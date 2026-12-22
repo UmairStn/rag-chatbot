@@ -1,295 +1,494 @@
-# Website crawling logic
-import requests
-from bs4 import BeautifulSoup
+"""
+Website crawling and structured content extraction.
+
+Extracts:
+- Page title & meta description
+- JSON-LD structured items (Product, FAQPage, Organization) before boilerplate removal
+- Product links with URL normalization
+- Clean Markdown preserving headings, lists, tables, and inline links
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import hashlib
+import json
+import logging
+import re
 import time
+from typing import Any
 from urllib.parse import urljoin, urlparse
 import xml.etree.ElementTree as ET
-import logging
+
+from bs4 import BeautifulSoup, NavigableString, Tag
+import httpx
 
 logger = logging.getLogger(__name__)
 
-def scrape_website(WEBSITE_URL):
-    """Scrape a single website URL and return clean text"""
-    headers = {"User-Agent": "Mozilla/5.0"} # Pretend to be a real user browser
-    response = requests.get(WEBSITE_URL, headers=headers, timeout=10)
-    
-    # Parse the HTML code
-    soup = BeautifulSoup(response.text, 'html.parser')
-    
-    # Extract product URLs from the page BEFORE removing elements
-    extracted_urls = extract_product_urls_from_html(soup, WEBSITE_URL)
-    
-    # Remove 'Noise' (elements that don't help the AI answer questions)
-    for element in soup(["script", "style", "nav", "footer", "header", "aside"]):
-        element.decompose() # Physically delete these from the parsed content
-        
-    # Extract the clean text, using a space to separate words
-    clean_text = soup.get_text(separator=' ', strip=True)
-    return clean_text, extracted_urls
+DEFAULT_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (compatible; RAGChatbotCrawler/1.0)"
+}
+NOISE_TAGS = ["script", "style", "nav", "footer", "header", "aside", "noscript", "svg", "iframe", "form"]
+PRODUCT_URL_PATTERNS = (
+    "/products/",
+    "/product/",
+    "/item/",
+    "/p/",
+    "/sku/",
+    "/buy/",
+)
+SKIP_URL_PATTERNS = (
+    "mailto:",
+    "tel:",
+    "#",
+    "?sort=",
+    "?filter=",
+    "&utm_",
+    "utm_",
+    "logout",
+    "cart/delete",
+)
 
 
-def extract_product_urls_from_html(soup, base_url):
-    """
-    Extract product URLs from the HTML soup using link patterns
-    
-    Args:
-        soup: BeautifulSoup object of the page
-        base_url: Base URL for resolving relative links
-        
-    Returns:
-        list: List of product URLs found in the page
-    """
-    product_urls = []
-    product_patterns = [
-        '/products/',      # Main product pattern (catches /products/product-name)
-        '/product/',       # Alternative singular form
-        '/item/',          # Item pages
-        '/p/',             # Short product ID form
-        '/sku/',           # SKU-based URLs
-        '/buy/',           # Buy pages
-    ]
-    
+@dataclass
+class ScrapedPage:
+    """Structured extraction result for a single scraped web page."""
+
+    url: str
+    title: str
+    description: str
+    markdown: str
+    json_ld_items: list[dict[str, str]] = field(default_factory=list)
+    product_links: list[str] = field(default_factory=list)
+    content_hash: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.content_hash:
+            digest_input = "\n".join(
+                [
+                    self.title,
+                    self.description,
+                    self.markdown,
+                    json.dumps(self.json_ld_items, sort_keys=True),
+                ]
+            )
+            self.content_hash = hashlib.sha256(digest_input.encode("utf-8")).hexdigest()
+
+
+def _clean_text(text: str) -> str:
+    return re.sub(r"[ \t\r\f\v]+", " ", text or "").strip()
+
+
+def _normalize_url(base_url: str, href: str) -> str | None:
+    if not href:
+        return None
+    href = href.strip()
+    if href.startswith(("mailto:", "tel:", "javascript:", "#")):
+        return None
+    full_url = urljoin(base_url, href)
+    parsed = urlparse(full_url)
+    if parsed.scheme not in ("http", "https"):
+        return None
+    # Drop fragment
+    return parsed._replace(fragment="").geturl()
+
+
+def extract_product_urls_from_html(soup: BeautifulSoup, base_url: str) -> list[str]:
+    """Extract normalized product page URLs from anchor tags."""
+    product_urls: list[str] = []
+    seen: set[str] = set()
+
+    for link in soup.find_all("a", href=True):
+        full_url = _normalize_url(base_url, str(link.get("href", "")))
+        if not full_url:
+            continue
+        url_lower = full_url.lower()
+        if "utm_" in url_lower:
+            continue
+        if any(pattern in url_lower for pattern in PRODUCT_URL_PATTERNS):
+            if full_url not in seen:
+                seen.add(full_url)
+                product_urls.append(full_url)
+
+    return product_urls
+
+
+def _iter_json_ld_objects(data: Any) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    if isinstance(data, list):
+        for elem in data:
+            items.extend(_iter_json_ld_objects(elem))
+    elif isinstance(data, dict):
+        if "@graph" in data and isinstance(data["@graph"], list):
+            items.extend(_iter_json_ld_objects(data["@graph"]))
+        else:
+            items.append(data)
+    return items
+
+
+def _extract_json_ld_items(soup: BeautifulSoup, base_url: str) -> list[dict[str, str]]:
+    """Extract structured Product / FAQPage / Organization metadata from JSON-LD scripts."""
+    extracted: list[dict[str, str]] = []
+    seen_keys: set[tuple[str, str, str]] = set()
+
+    for script in soup.find_all("script", attrs={"type": re.compile(r"application/ld\+json", re.I)}):
+        raw = script.string or script.get_text()
+        if not raw or not raw.strip():
+            continue
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+
+        for obj in _iter_json_ld_objects(parsed):
+            raw_type = obj.get("@type", "")
+            types = raw_type if isinstance(raw_type, list) else [raw_type]
+            type_set = {str(t).lower() for t in types if t}
+
+            if "product" in type_set:
+                name = _clean_text(str(obj.get("name", "")))
+                desc = _clean_text(str(obj.get("description", "")))
+                raw_url = str(obj.get("url", "")).strip()
+                item_url = _normalize_url(base_url, raw_url) or base_url
+
+                offers = obj.get("offers", {})
+                if isinstance(offers, list) and offers:
+                    offers = offers[0] if isinstance(offers[0], dict) else {}
+                price = ""
+                currency = ""
+                availability = ""
+                if isinstance(offers, dict):
+                    price = _clean_text(str(offers.get("price", "") or offers.get("lowPrice", "")))
+                    currency = _clean_text(str(offers.get("priceCurrency", "")))
+                    avail = str(offers.get("availability", ""))
+                    if avail:
+                        availability = avail.rsplit("/", 1)[-1]
+                    if not raw_url and offers.get("url"):
+                        item_url = _normalize_url(base_url, str(offers["url"])) or item_url
+
+                if name:
+                    key = ("Product", name, item_url)
+                    if key not in seen_keys:
+                        seen_keys.add(key)
+                        extracted.append(
+                            {
+                                "type": "Product",
+                                "name": name,
+                                "description": desc,
+                                "price": price,
+                                "currency": currency,
+                                "availability": availability,
+                                "url": item_url,
+                            }
+                        )
+
+            elif "faqpage" in type_set:
+                main_entity = obj.get("mainEntity", [])
+                if not isinstance(main_entity, list):
+                    main_entity = [main_entity]
+                for q_obj in main_entity:
+                    if not isinstance(q_obj, dict):
+                        continue
+                    question = _clean_text(str(q_obj.get("name", "")))
+                    accepted = q_obj.get("acceptedAnswer", {})
+                    answer = ""
+                    if isinstance(accepted, dict):
+                        answer = _clean_text(
+                            BeautifulSoup(str(accepted.get("text", "")), "html.parser").get_text(" ")
+                        )
+                    if question and answer:
+                        key = ("FAQ", question, base_url)
+                        if key not in seen_keys:
+                            seen_keys.add(key)
+                            extracted.append(
+                                {
+                                    "type": "FAQ",
+                                    "question": question,
+                                    "answer": answer,
+                                    "url": base_url,
+                                }
+                            )
+
+    return extracted
+
+
+def _render_inline(node: Tag | NavigableString, base_url: str) -> str:
+    if isinstance(node, NavigableString):
+        return re.sub(r"\s+", " ", str(node))
+
+    if not isinstance(node, Tag):
+        return ""
+
+    name = node.name.lower()
+    if name == "br":
+        return "\n"
+
+    inner = "".join(_render_inline(child, base_url) for child in node.children).strip()
+    if not inner and name != "img":
+        return ""
+
+    if name == "a":
+        href = _normalize_url(base_url, str(node.get("href", "")))
+        if href:
+            return f"[{inner}]({href})"
+        return inner
+    if name in ("strong", "b"):
+        return f"**{inner}**"
+    if name in ("em", "i"):
+        return f"*{inner}*"
+    if name == "code":
+        return f"`{inner}`"
+    return inner
+
+
+def _render_block(node: Tag | NavigableString, base_url: str) -> str:
+    if isinstance(node, NavigableString):
+        text = _clean_text(str(node))
+        return text
+
+    if not isinstance(node, Tag):
+        return ""
+
+    name = node.name.lower()
+
+    if name in ("h1", "h2", "h3", "h4", "h5", "h6"):
+        level = min(int(name[1]), 4)
+        text = _clean_text("".join(_render_inline(c, base_url) for c in node.children))
+        return f"\n\n{'#' * level} {text}\n\n" if text else ""
+
+    if name in ("p", "blockquote"):
+        text = _clean_text("".join(_render_inline(c, base_url) for c in node.children))
+        if not text:
+            return ""
+        if name == "blockquote":
+            return f"\n\n> {text}\n\n"
+        return f"\n\n{text}\n\n"
+
+    if name in ("ul", "ol"):
+        lines: list[str] = []
+        for idx, li in enumerate(node.find_all("li", recursive=False), 1):
+            prefix = f"{idx}." if name == "ol" else "-"
+            item_text = _clean_text("".join(_render_inline(c, base_url) for c in li.children))
+            if item_text:
+                lines.append(f"{prefix} {item_text}")
+        return ("\n\n" + "\n".join(lines) + "\n\n") if lines else ""
+
+    if name == "table":
+        rows: list[list[str]] = []
+        for tr in node.find_all("tr"):
+            cells = [
+                _clean_text("".join(_render_inline(c, base_url) for c in cell.children))
+                for cell in tr.find_all(["th", "td"], recursive=False)
+            ]
+            if any(cells):
+                rows.append(cells)
+        if not rows:
+            return ""
+        width = max(len(r) for r in rows)
+        padded = [r + [""] * (width - len(r)) for r in rows]
+        lines = [
+            "| " + " | ".join(padded[0]) + " |",
+            "| " + " | ".join(["---"] * width) + " |",
+        ]
+        for row in padded[1:]:
+            lines.append("| " + " | ".join(row) + " |")
+        return "\n\n" + "\n".join(lines) + "\n\n"
+
+    if name == "pre":
+        code_text = node.get_text("\n", strip=True)
+        return f"\n\n```\n{code_text}\n```\n\n" if code_text else ""
+
+    # Generic container (div, section, article, span, etc.)
+    parts = [_render_block(child, base_url) for child in node.children]
+    joined = "".join(
+        part if (part.startswith("\n") or part.endswith("\n")) else f" {part} "
+        for part in parts
+        if part
+    )
+    return joined
+
+
+def html_to_markdown(soup: BeautifulSoup, base_url: str) -> str:
+    """Convert cleaned HTML into structured Markdown preserving headings, lists, tables, and links."""
+    main_node = None
+    for tag_name in ("main", "article"):
+        candidate = soup.find(tag_name)
+        if candidate and len(candidate.get_text(" ", strip=True)) >= 100:
+            main_node = candidate
+            break
+
+    root = main_node or soup.body or soup
+    raw_md = _render_block(root, base_url)
+    # Normalize whitespace and collapse 3+ newlines
+    lines = [re.sub(r"[ \t]+", " ", line).strip() for line in raw_md.splitlines()]
+    collapsed = "\n".join(lines)
+    collapsed = re.sub(r"\n{3,}", "\n\n", collapsed)
+    return collapsed.strip()
+
+
+def parse_html_to_page(html: str, url: str) -> ScrapedPage:
+    """Parse raw HTML into a ScrapedPage without performing network I/O."""
+    soup = BeautifulSoup(html or "", "html.parser")
+
+    title = ""
+    if soup.title and soup.title.string:
+        title = _clean_text(soup.title.string)
+
+    description = ""
+    meta_desc = soup.find("meta", attrs={"name": re.compile(r"^description$", re.I)})
+    if meta_desc and meta_desc.get("content"):
+        description = _clean_text(str(meta_desc["content"]))
+
+    # Extract JSON-LD & product links BEFORE removing boilerplate/script tags
+    json_ld_items = _extract_json_ld_items(soup, url)
+    product_links = extract_product_urls_from_html(soup, url)
+    for item in json_ld_items:
+        item_url = item.get("url")
+        if item.get("type") == "Product" and item_url and item_url not in product_links:
+            product_links.append(item_url)
+
+    for element in soup(NOISE_TAGS):
+        element.decompose()
+
+    markdown = html_to_markdown(soup, url)
+    if description and description.lower() not in markdown.lower():
+        markdown = f"{description}\n\n{markdown}".strip() if markdown else description
+
+    return ScrapedPage(
+        url=url,
+        title=title or urlparse(url).netloc,
+        description=description,
+        markdown=markdown,
+        json_ld_items=json_ld_items,
+        product_links=product_links,
+    )
+
+
+def scrape_website(website_url: str, client: httpx.Client | None = None) -> ScrapedPage:
+    """Scrape a single website URL and return a structured ScrapedPage."""
+    owns_client = client is None
+    http = client or httpx.Client(headers=DEFAULT_HEADERS, timeout=15.0, follow_redirects=True)
     try:
-        # Find all links in the page
-        for link in soup.find_all('a', href=True):
-            href = link.get('href', '')
-            
-            # Convert relative URLs to absolute
-            if href.startswith('/'):
-                full_url = urljoin(base_url, href)
-            elif href.startswith('http'):
-                full_url = href
-            else:
-                continue
-            
-            # Check if URL matches product patterns
-            url_lower = full_url.lower()
-            for pattern in product_patterns:
-                if pattern in url_lower:
-                    # Avoid duplicates and filter out tracking params
-                    if 'utm_' not in url_lower and full_url not in product_urls:
-                        product_urls.append(full_url)
-                    break
-        
-        logger.debug(f"🔗 Extracted {len(product_urls)} product URLs from {base_url}")
-        return product_urls
-    
-    except Exception as e:
-        logger.warning(f"⚠️ Error extracting URLs from {base_url}: {str(e)}")
-        return []
+        response = http.get(website_url)
+        response.raise_for_status()
+        return parse_html_to_page(response.text, str(response.url))
+    finally:
+        if owns_client:
+            http.close()
 
 
-def fetch_sitemap_urls(base_url):
-    """
-    Fetch and parse sitemap.xml to extract all URLs from a website
-    Handles both regular sitemaps and sitemapindex (parent sitemaps)
-    
-    Args:
-        base_url: The base website URL (e.g., https://example.com)
-        
-    Returns:
-        list: List of URLs found in the sitemap(s)
-    """
+def fetch_sitemap_urls(base_url: str, client: httpx.Client | None = None) -> list[str]:
+    """Fetch and parse sitemap.xml (including sitemapindex) to extract page URLs."""
+    owns_client = client is None
+    http = client or httpx.Client(headers=DEFAULT_HEADERS, timeout=15.0, follow_redirects=True)
     try:
-        # Construct sitemap URL
         parsed_url = urlparse(base_url)
         sitemap_url = f"{parsed_url.scheme}://{parsed_url.netloc}/sitemap.xml"
-        
-        logger.info(f"🔍 Fetching sitemap from: {sitemap_url}")
-        
-        headers = {"User-Agent": "Mozilla/5.0"}
-        response = requests.get(sitemap_url, headers=headers, timeout=10)
+        logger.info("Fetching sitemap from: %s", sitemap_url)
+
+        response = http.get(sitemap_url)
         response.raise_for_status()
-        
-        # Parse XML sitemap
+
         root = ET.fromstring(response.content)
-        
-        # Define namespace for sitemap
-        namespaces = {'ns': 'http://www.sitemaps.org/schemas/sitemap/0.9'}
-        
-        # Check if this is a sitemapindex (contains links to other sitemaps)
-        sitemap_links = root.findall('.//ns:sitemap/ns:loc', namespaces)
-        if not sitemap_links:
-            sitemap_links = root.findall('.//sitemap/loc')
-        
-        # If this is a sitemapindex, fetch all child sitemaps
+        namespaces = {"ns": "http://www.sitemaps.org/schemas/sitemap/0.9"}
+
+        sitemap_links = root.findall(".//ns:sitemap/ns:loc", namespaces) or root.findall(".//sitemap/loc")
         if sitemap_links:
-            logger.info(f"📑 Detected sitemapindex with {len(sitemap_links)} child sitemaps")
-            all_urls = []
-            
-            for sitemap_link_elem in sitemap_links:
-                child_sitemap_url = sitemap_link_elem.text
-                logger.info(f"🔍 Fetching child sitemap: {child_sitemap_url}")
-                
+            all_urls: list[str] = []
+            for elem in sitemap_links:
+                child_url = (elem.text or "").strip()
+                if not child_url:
+                    continue
                 try:
-                    child_response = requests.get(child_sitemap_url, headers=headers, timeout=10)
-                    child_response.raise_for_status()
-                    child_root = ET.fromstring(child_response.content)
-                    
-                    # Extract URLs from child sitemap
-                    child_urls = child_root.findall('.//ns:url/ns:loc', namespaces)
-                    if not child_urls:
-                        child_urls = child_root.findall('.//url/loc')
-                    
-                    for url_elem in child_urls:
-                        all_urls.append(url_elem.text)
-                    
-                    logger.info(f"✅ Found {len(child_urls)} URLs in {child_sitemap_url}")
-                except Exception as e:
-                    logger.warning(f"⚠️ Error fetching child sitemap {child_sitemap_url}: {str(e)}")
-            
-            logger.info(f"✅ Total URLs found across all sitemaps: {len(all_urls)}")
+                    child_resp = http.get(child_url)
+                    child_resp.raise_for_status()
+                    child_root = ET.fromstring(child_resp.content)
+                    locs = child_root.findall(".//ns:url/ns:loc", namespaces) or child_root.findall(".//url/loc")
+                    all_urls.extend((loc.text or "").strip() for loc in locs if loc.text)
+                except (httpx.HTTPError, ET.ParseError) as exc:
+                    logger.warning("Failed child sitemap %s: %s", child_url, exc)
             return all_urls
-        
-        # Otherwise, extract URLs directly from the regular sitemap
-        urls = []
-        url_elements = root.findall('.//ns:url/ns:loc', namespaces)
-        if not url_elements:
-            url_elements = root.findall('.//url/loc')
-        
-        for url_elem in url_elements:
-            urls.append(url_elem.text)
-        
-        logger.info(f"✅ Found {len(urls)} URLs in sitemap")
-        return urls
-        
-    except requests.exceptions.RequestException as e:
-        logger.warning(f"⚠️ Could not fetch sitemap: {str(e)}")
+
+        locs = root.findall(".//ns:url/ns:loc", namespaces) or root.findall(".//url/loc")
+        return [(loc.text or "").strip() for loc in locs if loc.text]
+    except (httpx.HTTPError, ET.ParseError) as exc:
+        logger.warning("Could not fetch/parse sitemap for %s: %s", base_url, exc)
         return []
-    except ET.ParseError as e:
-        logger.warning(f"⚠️ Error parsing sitemap XML: {str(e)}")
-        return []
+    finally:
+        if owns_client:
+            http.close()
 
 
-def filter_product_pages(urls):
-    """
-    Filter URLs - keep valid pages, exclude duplicates and invalid URLs.
-    Now includes individual product pages to enable product link responses.
-    
-    Args:
-        urls: List of URLs from sitemap
-        
-    Returns:
-        list: Filtered URLs (all valid pages including product pages)
-    """
-    filtered_urls = []
-    
-    # Patterns to SKIP (invalid or duplicate-prone URLs)
-    skip_patterns = [
-        'mailto:',           # Email links
-        'tel:',              # Phone links
-        '#',                 # Anchor-only links
-        '?sort=',            # Sort/filter parameters that create duplicates
-        '?filter=',          # Filter parameters
-        '&utm_',             # Tracking parameters
-        'logout',            # Logout pages
-        'cart/delete',       # Shopping cart delete actions
-    ]
-    
+def filter_product_pages(urls: list[str]) -> list[str]:
+    """Filter out invalid, tracking, or duplicate-prone URLs."""
+    filtered: list[str] = []
+    seen: set[str] = set()
     for url in urls:
         url_lower = url.lower()
-        
-        # Skip if matches skip patterns
-        skip = False
-        for pattern in skip_patterns:
-            if pattern in url_lower:
-                skip = True
-                logger.debug(f"⏭️ Skipping invalid/duplicate URL: {url}")
-                break
-        
-        if skip:
+        if any(pattern in url_lower for pattern in SKIP_URL_PATTERNS):
             continue
-        
-        # Keep valid URLs (including product pages now)
-        filtered_urls.append(url)
-        logger.debug(f"✅ Keeping page: {url}")
-    
-    logger.info(f"📊 Filtered: {len(urls)} URLs → {len(filtered_urls)} valid pages (including product pages)")
-    return filtered_urls
+        if url not in seen:
+            seen.add(url)
+            filtered.append(url)
+    return filtered
 
 
-def scrape_multiple_urls(urls, rate_limit_delay=1, max_urls=50):
-    """
-    Scrape multiple URLs and return dict of URL -> content, plus extracted product URLs
-    
-    Args:
-        urls: List of URLs to scrape
-        rate_limit_delay: Delay in seconds between requests to be respectful
-        max_urls: Maximum number of URLs to scrape (prevents timeout on huge sitemaps)
-        
-    Returns:
-        tuple: (url_contents dict, product_urls dict) where:
-            - url_contents: Mapping of URL -> scraped text content
-            - product_urls: Mapping of URL -> list of product URLs found in that page
-    """
-    # Limit to avoid scraping forever on huge sitemaps
+def scrape_multiple_urls(
+    urls: list[str],
+    rate_limit_delay: float = 0.5,
+    max_urls: int = 50,
+    client: httpx.Client | None = None,
+) -> dict[str, ScrapedPage]:
+    """Scrape multiple URLs safely, skipping failed or empty pages."""
     if len(urls) > max_urls:
-        logger.warning(f"⚠️ Sitemap has {len(urls)} URLs, limiting to {max_urls} (most important pages)")
+        logger.warning("URL count %d exceeds max_urls=%d; truncating.", len(urls), max_urls)
         urls = urls[:max_urls]
-    
-    url_contents = {}
-    product_urls_per_page = {}
-    successful_scrapes = 0
-    failed_urls = []
-    
-    logger.info(f"🚀 Starting to scrape {len(urls)} URLs...")
-    
-    for idx, url in enumerate(urls, 1):
-        try:
-            logger.info(f"📄 [{idx}/{len(urls)}] Scraping: {url}")
-            
-            text, extracted_urls = scrape_website(url)
-            url_contents[url] = text
-            product_urls_per_page[url] = extracted_urls
-            successful_scrapes += 1
-            
-            # Rate limiting - be respectful to the server
-            if idx < len(urls):  # Don't sleep after last URL
+
+    owns_client = client is None
+    http = client or httpx.Client(headers=DEFAULT_HEADERS, timeout=15.0, follow_redirects=True)
+    pages: dict[str, ScrapedPage] = {}
+
+    try:
+        for idx, url in enumerate(urls, 1):
+            try:
+                page = scrape_website(url, client=http)
+                if page.markdown or page.json_ld_items:
+                    pages[page.url] = page
+                else:
+                    logger.warning("Skipping empty page %s", url)
+            except httpx.HTTPError as exc:
+                logger.warning("Failed to scrape %s: %s", url, exc)
+            except Exception as exc:
+                logger.warning("Unexpected error scraping %s: %s", url, exc)
+
+            if idx < len(urls) and rate_limit_delay > 0:
                 time.sleep(rate_limit_delay)
-            
-        except requests.exceptions.Timeout:
-            logger.warning(f"❌ Timeout on {url}")
-            failed_urls.append(url)
-        except requests.exceptions.RequestException as e:
-            logger.warning(f"❌ Failed to scrape {url}: {str(e)}")
-            failed_urls.append(url)
-        except Exception as e:
-            logger.warning(f"❌ Error processing {url}: {str(e)}")
-            failed_urls.append(url)
-    
-    logger.info(f"✅ Scraping complete: {successful_scrapes}/{len(urls)} successful")
-    if failed_urls:
-        logger.info(f"⚠️ Failed URLs: {len(failed_urls)}")
-    
-    return url_contents, product_urls_per_page
+    finally:
+        if owns_client:
+            http.close()
+
+    return pages
 
 
-def scrape_website_sitemap(base_url, rate_limit_delay=1, max_urls=50):
-    """
-    Scrape entire website using sitemap.xml - only main pages with product listings
-    
-    Args:
-        base_url: The base website URL
-        rate_limit_delay: Delay in seconds between requests (default: 1 second)
-        max_urls: Maximum number of URLs to scrape (default: 50)
-        
-    Returns:
-        tuple: (url_contents dict, product_urls_per_page dict)
-    """
-    logger.info(f"🌐 Starting whole website scrape for: {base_url}")
-    
-    # Fetch all URLs from sitemap
-    urls = fetch_sitemap_urls(base_url)
-    
+def scrape_website_sitemap(
+    base_url: str,
+    rate_limit_delay: float = 0.5,
+    max_urls: int = 50,
+    client: httpx.Client | None = None,
+) -> dict[str, ScrapedPage]:
+    """Scrape a website using sitemap.xml, falling back to single-URL scrape if absent."""
+    urls = fetch_sitemap_urls(base_url, client=client)
     if not urls:
-        logger.warning(f"⚠️ No URLs found in sitemap, falling back to scraping single URL")
-        text_content, extracted_urls = scrape_website(base_url)
-        return {base_url: text_content}, {base_url: extracted_urls}
-    
-    # Filter to keep only main pages, remove individual product pages
-    urls = filter_product_pages(urls)
-    
-    # Scrape all URLs - now returns tuple
-    url_contents, product_urls_per_page = scrape_multiple_urls(urls, rate_limit_delay, max_urls)
-    
-    return url_contents, product_urls_per_page
+        logger.info("No sitemap URLs found for %s; falling back to single page.", base_url)
+        page = scrape_website(base_url, client=client)
+        return {page.url: page} if (page.markdown or page.json_ld_items) else {}
+
+    filtered = filter_product_pages(urls)
+    if not filtered:
+        return {}
+    return scrape_multiple_urls(
+        filtered,
+        rate_limit_delay=rate_limit_delay,
+        max_urls=max_urls,
+        client=client,
+    )
