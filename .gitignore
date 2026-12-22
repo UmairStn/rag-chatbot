@@ -20,7 +20,6 @@ backend/.venv
 backend/.env
 backend/.env.*
 backend/data/
-backend/logs/
 backend/*.log
 backend/build/
 backend/dist/
@@ -38,7 +37,7 @@ backend/var/
 backend/wheels/
 backend/.installed.cfg
 
-# IDE
+# IDE & Tooling
 .vscode/
 .idea/
 *.swp
@@ -47,17 +46,17 @@ backend/.installed.cfg
 .DS_Store
 *.sublime-project
 *.sublime-workspace
+.pi/
+.opencode/
 
 # OS
 Thumbs.db
-.DS_Store
 
 # Root
 node_modules/
 **/__pycache__/
 .env
 .env.local
-widget/.env
 *.log
 .cache/
 .pytest_cache/
@@ -69,14 +68,6 @@ vector_db/
 .turbo/
 .next/
 *.pem
-.pem
-
-# Test files (development only)
-test.html
-test_product_links.py
-
-# product review file
-product_review.md
 
 # Graphify
 graphify-out/
