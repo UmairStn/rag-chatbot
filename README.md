@@ -1,60 +1,45 @@
-# 🤖 RAG Chatbot - Website AI Assistant
+# 🤖 RAG Chatbot — Multi-Tenant Website AI Assistant
 
-**one script chat bot is ready**
+An AI-powered Retrieval-Augmented Generation (RAG) chatbot platform that learns from any website, serves grounded answers through a FastAPI backend powered by Google Gemini, and embeds on third-party sites via a lightweight JavaScript widget.
 
-An AI-powered RAG chatbot system that learns from a website, serves answers through a FastAPI backend, and ships as a single embeddable widget.
+![RAG Chatbot Widget](docs/assets/ragChatBot.png)
 
-![RAG Chatbot Widget](logs/image/ragChatBot.png)
+## ✨ Overview
 
-## ✨ Project Overview
+- **Backend API (`backend/`)**: FastAPI service for scraping website content into Markdown + JSON-LD, building heading-aware parent–child chunks, generating Gemini embeddings, storing tenant-scoped vectors in ChromaDB, and answering queries via hybrid Vector + BM25 search and Gemini Flash.
+- **Embeddable Widget (`widget/`)**: Single UMD JavaScript bundle served via Nginx for dropping a chat UI onto any site.
+- **Docker Setup (`docker/`)**: Compose configuration for running the backend and widget containers together.
 
-This project delivers a complete, multi-tenant chatbot experience with two main pieces:
+## 🔁 Pipeline Flow
 
-- **Backend API**: Scrapes site content, builds vector embeddings, stores them in a vector database, and generates grounded answers with an LLM.
-- **Embeddable widget**: A single UMD JavaScript bundle that renders a Shadow DOM chat UI on any website.
-
-## ✅ What It Does
-
-- Trains on a website URL to build a searchable knowledge base
-- Answers user questions with retrieved, site-specific context
-- Keeps each client isolated with API keys and tenant IDs
-- Ships a plug-and-play widget for quick embedding
-
-## 🚀 Key Capabilities
-
-- Retrieval-augmented generation workflow (ingest → embed → retrieve → answer)
-- Multi-tenant data isolation
-- Shadow DOM widget to avoid CSS conflicts
-- Works across any site that can load a script tag
-
-## 🔁 Flow
-
-```
-Training:
-Website URL → Scraper → Chunking → Embeddings → Vector DB
-
-Chat:
-User question → Retrieve relevant chunks → LLM answer → Widget response
+```text
+Ingestion: Website URL(s) / Sitemap -> Markdown + JSON-LD Scraper -> Parent-Child Chunker -> Batched Gemini Embeddings -> ChromaDB
+Chat:      User Query -> Query Embedding + Local BM25 -> RRF Hybrid Search -> Parent Expansion -> Grounded Gemini Answer (+ Product Links)
 ```
 
-## 🧰 Technology Stack
+## 🚀 Quick Start
 
-- **Backend**: Python, FastAPI
-- **LLM**: Google Gemini
-- **Vector DB**: ChromaDB
-- **Scraping**: BeautifulSoup
-- **RAG Orchestration**: LangChain
-- **Widget**: UMD JavaScript bundle with Shadow DOM
+1. Copy `.env.template` to `.env` and fill in your keys (`GOOGLE_API_KEY` and `API_KEY`).
+2. Start with Docker Compose:
+   ```bash
+   docker compose -f docker/docker-compose.yml up --build
+   ```
+   Or run the backend directly:
+   ```bash
+   cd backend
+   pip install -r requirements.txt
+   python -m api.main
+   ```
+3. Run offline unit tests:
+   ```bash
+   cd backend
+   pytest
+   ```
+4. Open API docs at `http://localhost:8000/docs`.
 
-## 🧩 Core Components
+## 📖 Documentation
 
-- `backend/`: FastAPI service, scraping, indexing, and chat logic
-- `widget/`: Pre-built UMD bundles for embedding
-
-## 🎯 Intended Use Cases
-
-- E-commerce support
-- Documentation assistants
-- Service business FAQs
-- Product or portfolio Q&A
-
+- [Architecture Overview](docs/ARCHITECTURE.md) — Current codebase components and data flow
+- [API & Widget Reference](docs/API_AND_WIDGET.md) — Endpoints, environment variables, and widget usage
+- [Product Roadmap & Audit](docs/ROADMAP.md) — Planned upgrades for multi-tenancy, database migration, and production readiness
+- [Session Work Logs](docs/sessions/README.md) — Daily engineering work logs
