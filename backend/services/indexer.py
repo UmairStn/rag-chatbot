@@ -1,24 +1,29 @@
 """
-Website chunking, embedding, and ChromaDB indexing service.
+Website chunking, embedding, and PostgreSQL + pgvector indexing service.
 
 Features:
-- Strict client_id validation (prevents path traversal)
-- Embedding model + dimension metadata stored on each Chroma collection
-- Safe force_reindex (scrapes & chunks before replacing live data)
-- Content-hash deduplication to skip unchanged pages on incremental runs
+- Strict client_id validation (prevents invalid tenant slugs)
+- Embedding model + dimension metadata stored per document
+- Safe force_reindex (scrapes, chunks & embeds before replacing live tenant data)
+- Page-level content_hash skip + chunk-level chunk_hash embedding reuse
 """
 
 from __future__ import annotations
 
+import asyncio
+from collections import defaultdict
 import logging
-from pathlib import Path
-from uuid import uuid4
-
-import chromadb
-from chromadb.config import Settings as ChromaSettings
 
 from core.config import Settings, get_settings
 from core.validation import validate_client_id
+from db.session import get_session_factory
+from repositories.rag_repository import (
+    ChunkRecordInput,
+    IndexEmbeddingMeta,
+    PostgresRAGRepository,
+    RAGRepository,
+    compute_chunk_hash,
+)
 from services.chunker import DocumentChunk, chunk_scraped_pages
 from services.llm_client import EmbeddingProvider, get_llm_client
 from services.scraper import (
@@ -31,37 +36,18 @@ from services.scraper import (
 logger = logging.getLogger(__name__)
 
 
-def _get_chroma_client(client_db_path: Path) -> chromadb.PersistentClient:
-    client_db_path.mkdir(parents=True, exist_ok=True)
-    return chromadb.PersistentClient(
-        path=str(client_db_path),
-        settings=ChromaSettings(anonymized_telemetry=False),
-    )
-
-
-def _collection_metadata(provider: EmbeddingProvider) -> dict[str, str | int]:
-    return {
-        "embedding_model": provider.embedding_model,
-        "embedding_dim": provider.embedding_dimension,
-        "hnsw:space": "cosine",
-    }
-
-
-def _verify_collection_embedding_compat(
-    collection: chromadb.Collection,
+def _verify_embedding_compat(
+    meta: IndexEmbeddingMeta,
     provider: EmbeddingProvider,
 ) -> None:
-    meta = collection.metadata or {}
-    stored_model = meta.get("embedding_model")
-    stored_dim = meta.get("embedding_dim")
-    if stored_model and stored_model != provider.embedding_model:
+    if meta.embedding_model != provider.embedding_model:
         raise ValueError(
-            f"Existing index uses embedding model '{stored_model}', but current config uses "
+            f"Existing index uses embedding model '{meta.embedding_model}', but current config uses "
             f"'{provider.embedding_model}'. Re-index with force_reindex=true."
         )
-    if stored_dim and int(stored_dim) != int(provider.embedding_dimension):
+    if int(meta.embedding_dim) != int(provider.embedding_dimension):
         raise ValueError(
-            f"Existing index uses embedding dimension {stored_dim}, but current config uses "
+            f"Existing index uses embedding dimension {meta.embedding_dim}, but current config uses "
             f"{provider.embedding_dimension}. Re-index with force_reindex=true."
         )
 
@@ -85,137 +71,196 @@ def _scrape_target(url: str | list[str], use_sitemap: bool) -> dict[str, Scraped
     return {page.url: page} if (page.markdown or page.json_ld_items) else {}
 
 
-def _get_existing_url_hashes(collection: chromadb.Collection) -> dict[str, str]:
-    existing = collection.get(include=["metadatas"])
-    url_hashes: dict[str, str] = {}
-    for meta in existing.get("metadatas") or []:
-        if isinstance(meta, dict):
-            src = meta.get("source_url")
-            h = meta.get("content_hash")
-            if src and h:
-                url_hashes[str(src)] = str(h)
-    return url_hashes
-
-
-def _upsert_chunks(
-    collection: chromadb.Collection,
+async def _prepare_chunks_by_url(
     chunks: list[DocumentChunk],
-    client_id: str,
-    embedding_provider: EmbeddingProvider,
-) -> int:
-    texts_to_embed = [c.enriched_text for c in chunks]
-    vectors = embedding_provider.embed_documents(texts_to_embed)
+    provider: EmbeddingProvider,
+    repo: RAGRepository,
+    tenant_id,
+    allow_reuse: bool,
+) -> tuple[dict[str, list[ChunkRecordInput]], int]:
+    """Embed missing chunks (reusing existing vectors by chunk_hash when safe)."""
+    chunk_hashes = [compute_chunk_hash(c.enriched_text) for c in chunks]
+    reusable_vectors: dict[str, list[float]] = {}
+    if allow_reuse:
+        reusable_vectors = await repo.get_embeddings_by_chunk_hashes(tenant_id, chunk_hashes)
 
-    ids = [f"{client_id}:{c.chunk_index}:{uuid4().hex[:8]}" for c in chunks]
-    metadatas = [
-        {
-            "client_id": client_id,
-            "source_url": c.source_url,
-            "page_title": c.page_title[:300],
-            "section_title": c.section_title[:300],
-            "parent_text": c.parent_text,
-            "content_hash": c.content_hash,
-            "chunk_index": c.chunk_index,
-            "product_links": "|".join(c.product_links),
-        }
-        for c in chunks
-    ]
+    # Deduplicate missing embeddings within the batch so identical chunks are embedded once
+    missing_texts_by_hash: dict[str, str] = {}
+    for chunk, chash in zip(chunks, chunk_hashes):
+        if chash not in reusable_vectors and chash not in missing_texts_by_hash:
+            missing_texts_by_hash[chash] = chunk.enriched_text
 
-    # Add in safe batches for Chroma SQLite variable limits
-    batch_size = 200
-    for start in range(0, len(chunks), batch_size):
-        end = start + batch_size
-        collection.add(
-            ids=ids[start:end],
-            embeddings=vectors[start:end],
-            documents=texts_to_embed[start:end],
-            metadatas=metadatas[start:end],
+    if missing_texts_by_hash:
+        ordered_hashes = list(missing_texts_by_hash.keys())
+        ordered_texts = [missing_texts_by_hash[h] for h in ordered_hashes]
+        new_vectors = await asyncio.to_thread(provider.embed_documents, ordered_texts)
+        for chash, vec in zip(ordered_hashes, new_vectors):
+            reusable_vectors[chash] = vec
+
+    reused_count = sum(1 for chash in chunk_hashes if chash not in missing_texts_by_hash)
+
+    grouped: dict[str, list[ChunkRecordInput]] = defaultdict(list)
+    for chunk, chash in zip(chunks, chunk_hashes):
+        grouped[chunk.source_url].append(
+            ChunkRecordInput(
+                chunk_index=chunk.chunk_index,
+                chunk_hash=chash,
+                enriched_text=chunk.enriched_text,
+                parent_text=chunk.parent_text,
+                source_url=chunk.source_url,
+                page_title=chunk.page_title,
+                section_title=chunk.section_title,
+                product_links=list(chunk.product_links),
+                embedding=reusable_vectors[chash],
+            )
         )
-    return len(chunks)
+    return dict(grouped), reused_count
 
 
-def index_website_data(
+async def _run_ingest_with_repo(
+    url: str | list[str],
+    client_id: str,
+    use_sitemap: bool,
+    force_reindex: bool,
+    provider: EmbeddingProvider,
+    repo: RAGRepository,
+) -> dict:
+    tenant = await repo.get_or_create_tenant(client_id)
+    source_urls = list(url) if isinstance(url, list) else [url]
+
+    try:
+        existing_meta = await repo.get_tenant_embedding_meta(tenant.id)
+        if existing_meta is not None and not force_reindex:
+            _verify_embedding_compat(existing_meta, provider)
+
+        # 1. Scrape FIRST so a failed scrape never destroys live tenant data
+        pages = await asyncio.to_thread(_scrape_target, url, use_sitemap)
+        if not pages:
+            raise ValueError("No extractable content found at the provided URL(s).")
+
+        stored_hashes: dict[str, str] = {}
+        if not force_reindex and existing_meta is not None:
+            stored_hashes = await repo.get_document_hashes(tenant.id)
+
+        # 2. Incremental content-hash check when existing data is present
+        if not force_reindex and stored_hashes:
+            changed_pages: dict[str, ScrapedPage] = {
+                page_url: page
+                for page_url, page in pages.items()
+                if stored_hashes.get(page_url) != page.content_hash
+            }
+            if not changed_pages:
+                logger.info("All %d page(s) unchanged for %s; skipping embeddings.", len(pages), client_id)
+                return {
+                    "status": "already_indexed",
+                    "chunks_indexed": 0,
+                    "message": (
+                        f"Data for {client_id} is already up to date. Use force_reindex=True to rebuild."
+                    ),
+                }
+
+            chunks = chunk_scraped_pages(changed_pages)
+            if not chunks:
+                raise ValueError("Scraped pages produced zero text chunks.")
+
+            chunks_by_url, reused_count = await _prepare_chunks_by_url(
+                chunks=chunks,
+                provider=provider,
+                repo=repo,
+                tenant_id=tenant.id,
+                allow_reuse=True,
+            )
+            indexed_count = await repo.save_incremental_pages(
+                tenant_id=tenant.id,
+                pages=changed_pages,
+                chunks_by_url=chunks_by_url,
+                embedding_model=provider.embedding_model,
+                embedding_dim=provider.embedding_dimension,
+                source_urls=source_urls,
+                use_sitemap=use_sitemap,
+            )
+            logger.info(
+                "Incrementally indexed %d chunks (%d reused embeddings) for %s",
+                indexed_count,
+                reused_count,
+                client_id,
+            )
+            return {
+                "status": "success",
+                "chunks_indexed": indexed_count,
+                "message": f"Indexed {indexed_count} updated/new chunks for {client_id}",
+            }
+
+        # 3. Full fresh index or force_reindex
+        chunks = chunk_scraped_pages(pages)
+        if not chunks:
+            raise ValueError("Scraped pages produced zero text chunks.")
+
+        chunks_by_url, _ = await _prepare_chunks_by_url(
+            chunks=chunks,
+            provider=provider,
+            repo=repo,
+            tenant_id=tenant.id,
+            allow_reuse=False,
+        )
+        indexed_count = await repo.replace_tenant_index(
+            tenant_id=tenant.id,
+            pages=pages,
+            chunks_by_url=chunks_by_url,
+            embedding_model=provider.embedding_model,
+            embedding_dim=provider.embedding_dimension,
+            source_urls=source_urls,
+            use_sitemap=use_sitemap,
+            force_reindex=force_reindex,
+        )
+        logger.info("Indexed %d chunks for %s", indexed_count, client_id)
+        return {
+            "status": "success",
+            "chunks_indexed": indexed_count,
+            "message": f"Indexed {indexed_count} chunks for {client_id}",
+        }
+    except Exception as exc:
+        await repo.record_failed_ingest_job(
+            tenant_id=tenant.id,
+            source_urls=source_urls,
+            use_sitemap=use_sitemap,
+            force_reindex=force_reindex,
+            error_message=str(exc),
+        )
+        raise
+
+
+async def index_website_data(
     url: str | list[str],
     client_id: str,
     use_sitemap: bool = False,
     force_reindex: bool = False,
     settings: Settings | None = None,
     embedding_provider: EmbeddingProvider | None = None,
+    repo: RAGRepository | None = None,
 ) -> dict:
-    """Scrape, chunk, embed, and store website content in ChromaDB for a tenant."""
+    """Scrape, chunk, embed, and store website content in PostgreSQL + pgvector for a tenant."""
     validate_client_id(client_id)
     cfg = settings or get_settings()
     provider = embedding_provider or get_llm_client(cfg)
 
-    client_db_path = cfg.resolved_vector_db_path / client_id
-    chroma_client = _get_chroma_client(client_db_path)
+    if repo is not None:
+        return await _run_ingest_with_repo(
+            url=url,
+            client_id=client_id,
+            use_sitemap=use_sitemap,
+            force_reindex=force_reindex,
+            provider=provider,
+            repo=repo,
+        )
 
-    # Check compatibility before scraping if an index already exists
-    existing_collection = None
-    try:
-        existing_collection = chroma_client.get_collection(name=client_id)
-    except Exception:
-        existing_collection = None
-
-    if existing_collection is not None and not force_reindex and existing_collection.count() > 0:
-        _verify_collection_embedding_compat(existing_collection, provider)
-
-    # 1. Scrape FIRST so a failed scrape never destroys live tenant data
-    pages = _scrape_target(url, use_sitemap=use_sitemap)
-    if not pages:
-        raise ValueError("No extractable content found at the provided URL(s).")
-
-    # 2. Incremental content-hash check when not force-reindexing
-    if not force_reindex and existing_collection is not None and existing_collection.count() > 0:
-        stored_hashes = _get_existing_url_hashes(existing_collection)
-        changed_pages: dict[str, ScrapedPage] = {}
-        stale_urls: list[str] = []
-
-        for page_url, page in pages.items():
-            if stored_hashes.get(page_url) != page.content_hash:
-                changed_pages[page_url] = page
-                if page_url in stored_hashes:
-                    stale_urls.append(page_url)
-
-        if not changed_pages:
-            logger.info("All %d page(s) unchanged for %s; skipping embeddings.", len(pages), client_id)
-            return {
-                "status": "already_indexed",
-                "chunks_indexed": 0,
-                "message": f"Data for {client_id} is already up to date. Use force_reindex=True to rebuild.",
-            }
-
-        chunks = chunk_scraped_pages(changed_pages)
-        if not chunks:
-            raise ValueError("Scraped pages produced zero text chunks.")
-
-        for stale_url in stale_urls:
-            existing_collection.delete(where={"source_url": stale_url})
-
-        indexed_count = _upsert_chunks(existing_collection, chunks, client_id, provider)
-        logger.info("Incrementally indexed %d chunks for %s", indexed_count, client_id)
-        return {
-            "status": "success",
-            "chunks_indexed": indexed_count,
-            "message": f"Indexed {indexed_count} updated/new chunks for {client_id}",
-        }
-
-    # 3. Full fresh index (or force_reindex)
-    chunks = chunk_scraped_pages(pages)
-    if not chunks:
-        raise ValueError("Scraped pages produced zero text chunks.")
-
-    if existing_collection is not None:
-        chroma_client.delete_collection(name=client_id)
-
-    collection = chroma_client.create_collection(
-        name=client_id,
-        metadata=_collection_metadata(provider),
-    )
-    indexed_count = _upsert_chunks(collection, chunks, client_id, provider)
-    logger.info("Indexed %d chunks for %s", indexed_count, client_id)
-    return {
-        "status": "success",
-        "chunks_indexed": indexed_count,
-        "message": f"Indexed {indexed_count} chunks for {client_id}",
-    }
+    session_factory = get_session_factory(cfg)
+    async with session_factory() as session:
+        return await _run_ingest_with_repo(
+            url=url,
+            client_id=client_id,
+            use_sitemap=use_sitemap,
+            force_reindex=force_reindex,
+            provider=provider,
+            repo=PostgresRAGRepository(session),
+        )

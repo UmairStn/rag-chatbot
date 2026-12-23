@@ -1,12 +1,33 @@
 name: chatbot-rag
 
-
 services:
+  postgres:
+    container_name: chatbot-rag-postgres
+    image: pgvector/pgvector:pg16
+    env_file:
+      - ../.env
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-chatbot}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-chatbot}
+      POSTGRES_DB: ${POSTGRES_DB:-chatbot_rag}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-chatbot} -d ${POSTGRES_DB:-chatbot_rag}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
   backend:
     container_name: chatbot-rag-backend
     build:
       context: ..
       dockerfile: docker/backend.Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
     env_file:
       - ../.env
     ports:
@@ -16,8 +37,8 @@ services:
       API_PORT: 8000
       API_RELOAD: "False"
       ALLOWED_ORIGINS: "http://localhost:8080,http://127.0.0.1:8080"
-    volumes:
-      - ../backend/data/vector_db:/app/backend/data/vector_db
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-chatbot}:${POSTGRES_PASSWORD:-chatbot}@postgres:5432/${POSTGRES_DB:-chatbot_rag}
+    command: sh -c "alembic upgrade head && uvicorn api.main:app --host 0.0.0.0 --port 8000"
 
   widget:
     container_name: chatbot-rag-widget
@@ -28,4 +49,4 @@ services:
       - "8080:80"
 
 volumes:
-  backend_vector_db:
+  postgres_data:

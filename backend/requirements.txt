@@ -11,11 +11,18 @@ requests>=2.31.0
 # Extraction, Chunking & Hybrid Search
 beautifulsoup4>=4.12.2
 markdownify>=0.13.1
-rank-bm25>=0.2.2
 tiktoken>=0.7.0
 
-# Vector Database
-chromadb>=0.5.23
+# Database & Vector Store (PostgreSQL + pgvector)
+sqlalchemy[asyncio]>=2.0.35
+asyncpg>=0.30.0
+pgvector>=0.3.6
+alembic>=1.14.0
+greenlet>=3.1.0
+
+# Rate Limiting & Encryption
+slowapi>=0.1.9
+cryptography>=43.0.0
 
 # Environment & Server Utils
 python-dotenv>=1.0.0

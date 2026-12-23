@@ -37,15 +37,36 @@ class Settings(BaseSettings):
         alias="ALLOWED_ORIGINS",
     )
 
-    # Vector DB Storage
-    vector_db_path: str = Field(default="backend/data/vector_db", alias="VECTOR_DB_PATH")
+    # Rate Limiting & SSRF Security
+    rate_limit_enabled: bool = Field(default=True, alias="RATE_LIMIT_ENABLED")
+    rate_limit_public_chat_ip: str = Field(default="20/minute", alias="RATE_LIMIT_PUBLIC_CHAT_IP")
+    rate_limit_public_chat_tenant: str = Field(
+        default="60/minute", alias="RATE_LIMIT_PUBLIC_CHAT_TENANT"
+    )
+    rate_limit_ingest: str = Field(default="5/minute", alias="RATE_LIMIT_INGEST")
+    rate_limit_chat: str = Field(default="60/minute", alias="RATE_LIMIT_CHAT")
+    rate_limit_widget_config: str = Field(default="120/minute", alias="RATE_LIMIT_WIDGET_CONFIG")
+    allow_private_ingest_urls: bool = Field(default=False, alias="ALLOW_PRIVATE_INGEST_URLS")
 
-    @property
-    def resolved_vector_db_path(self) -> Path:
-        path = Path(self.vector_db_path)
-        if not path.is_absolute():
-            path = REPO_ROOT / path
-        return path
+    # Part 4: Async Ingestion, Session Memory, Encryption & SPA Fallback
+    ingest_batch_size: int = Field(default=15, alias="INGEST_BATCH_SIZE")
+    max_ingest_urls: int = Field(default=250, alias="MAX_INGEST_URLS")
+    session_ttl_hours: int = Field(default=24, alias="SESSION_TTL_HOURS")
+    session_cleanup_interval_seconds: int = Field(
+        default=3600, alias="SESSION_CLEANUP_INTERVAL_SECONDS"
+    )
+    chat_history_window: int = Field(default=6, alias="CHAT_HISTORY_WINDOW")
+    chat_encryption_key: str = Field(default="", alias="CHAT_ENCRYPTION_KEY")
+    enable_playwright_fallback: bool = Field(default=False, alias="ENABLE_PLAYWRIGHT_FALLBACK")
+
+    # PostgreSQL + pgvector Database
+    database_url: str = Field(
+        default="postgresql+asyncpg://chatbot:chatbot@localhost:5432/chatbot_rag",
+        alias="DATABASE_URL",
+    )
+    db_pool_size: int = Field(default=5, alias="DB_POOL_SIZE")
+    db_max_overflow: int = Field(default=10, alias="DB_MAX_OVERFLOW")
+    db_echo: bool = Field(default=False, alias="DB_ECHO")
 
     @property
     def allowed_origins_list(self) -> list[str]:
@@ -56,6 +77,8 @@ class Settings(BaseSettings):
             raise ValueError("GOOGLE_API_KEY is missing or still set to the placeholder value.")
         if not self.api_key or self.api_key == "your_secure_api_key_here":
             raise ValueError("API_KEY is missing or still set to the placeholder value.")
+        if not self.database_url:
+            raise ValueError("DATABASE_URL is missing.")
 
 
 @lru_cache(maxsize=1)
