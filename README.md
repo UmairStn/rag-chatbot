@@ -6,15 +6,15 @@ An AI-powered Retrieval-Augmented Generation (RAG) chatbot platform that learns 
 
 ## ✨ Overview
 
-- **Backend API (`backend/`)**: FastAPI service for scraping website content into Markdown + JSON-LD, building heading-aware parent–child chunks, generating Gemini embeddings, storing tenant-scoped vectors in ChromaDB, and answering queries via hybrid Vector + BM25 search and Gemini Flash.
-- **Embeddable Widget (`widget/`)**: Single UMD JavaScript bundle served via Nginx for dropping a chat UI onto any site.
-- **Docker Setup (`docker/`)**: Compose configuration for running the backend and widget containers together.
+- **Backend API (`backend/`)**: Multi-tenant FastAPI service on PostgreSQL + `pgvector` with per-tenant hashed API keys (`sk_live_...`), domain-locked public widget endpoints, SSRF + `slowapi` rate-limit protections, resumable batch background ingestion (`202` + progress polling), encrypted expiring multi-turn chat memory, and Gemini SSE streaming.
+- **Embeddable Widget (`widget/`)**: TypeScript + Vite Shadow DOM UMD bundle (`attachShadow({ mode: "open" })`) with tenant branding auto-load, SSE streaming, `session_id` persistence, product cards, and mobile responsiveness—served from FastAPI (`/widget/rag-chat-widget.umd.js`) or Nginx.
+- **Docker Setup (`docker/`)**: Compose configuration for running PostgreSQL + `pgvector`, the backend API, and widget containers together.
 
 ## 🔁 Pipeline Flow
 
 ```text
-Ingestion: Website URL(s) / Sitemap -> Markdown + JSON-LD Scraper -> Parent-Child Chunker -> Batched Gemini Embeddings -> ChromaDB
-Chat:      User Query -> Query Embedding + Local BM25 -> RRF Hybrid Search -> Parent Expansion -> Grounded Gemini Answer (+ Product Links)
+Ingestion: POST /api/v1/ingest (202) -> SSRF Check -> Sitemap/Batch Scraper -> Parent-Child Chunker -> Gemini Embeddings (chunk_hash reuse) -> PostgreSQL + pgvector
+Chat:      POST /api/v1/(public/)chat -> Encrypted Expiring Session -> Conditional Rewrite -> SQL HNSW/tsvector + Local BM25 RRF -> Grounded Gemini JSON / SSE Stream
 ```
 
 ## 🚀 Quick Start
@@ -24,11 +24,17 @@ Chat:      User Query -> Query Embedding + Local BM25 -> RRF Hybrid Search -> Pa
    ```bash
    docker compose -f docker/docker-compose.yml up --build
    ```
-   Or run the backend directly:
+   Or run the backend directly (with Postgres running):
    ```bash
    cd backend
    pip install -r requirements.txt
+   alembic upgrade head
    python -m api.main
+   ```
+   Production server with Gunicorn:
+   ```bash
+   cd backend
+   gunicorn api.main:app -k uvicorn.workers.UvicornWorker --workers 2 --bind 0.0.0.0:8000
    ```
 3. Run offline unit tests:
    ```bash

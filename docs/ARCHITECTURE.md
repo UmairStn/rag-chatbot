@@ -5,54 +5,66 @@ This document describes the **actual current architecture** of `chatbot-rag` as 
 ## High-Level System
 
 ```text
-┌────────────────────────────┐         POST {apiUrl}/chat          ┌──────────────────────────┐
-│  Host Website              │ ──────────────────────────────────▶ │  FastAPI Backend (:8000) │
-│  rag-chat-widget.umd.js    │   (currently expects :3000 proxy    │  backend/api/main.py     │
-│  served from Nginx (:8080) │    or future domain-locked route)   └────────────┬─────────────┘
-└────────────────────────────┘                                                  │
-                                           ┌────────────────────────────────────┴───────────────────────────────────┐
-                                           ▼                                                                        ▼
+┌────────────────────────────┐   Origin-locked /api/v1/public/*   ┌──────────────────────────┐
+│  Customer Website          │ ─────────────────────────────────▶ │  FastAPI Backend (:8000) │
+│  rag-chat-widget.umd.js    │   (zero API secrets in browser)    │  backend/api/main.py     │
+│  served from Nginx (:8080) │                                    └────────────┬─────────────┘
+└────────────────────────────┘                                                 │
+                                  Admin / Server-to-Server (X-API-Key)         │
+                                  /api/v1/admin/*, /api/v1/ingest, /api/v1/chat│
+                                           ┌───────────────────────────────────┴───────────────────────────────────┐
+                                           ▼                                                                       ▼
                           ┌─────────────────────────────────┐                                     ┌─────────────────────────────────┐
-                          │  Ingestion Pipeline             │                                     │  Hybrid RAG Pipeline            │
-                          │  POST /ingest                   │                                     │  POST /chat                     │
-                          │  scraper -> chunker -> indexer  │                                     │  chatbot.py + llm_client.py     │
-                          │  - HTML -> Markdown + JSON-LD   │                                     │  - Query embed (RETRIEVAL_QUERY)│
-                          │  - Heading Parent-Child chunks  │                                     │  - Vector + BM25 RRF fusion     │
-                          │  - Batch Gemini embed + TPM cap │                                     │  - Parent expansion + 1 Flash   │
+                          │  Resumable Async Ingestion      │                                     │  Multi-Turn Streaming RAG       │
+                          │  POST /api/v1/ingest (202)      │                                     │  POST /api/v1/(public/)chat     │
+                          │  ingest_runner.py + scraper.py  │                                     │  chatbot.py + llm_client.py     │
+                          │  - SSRF + JS SPA fallback       │                                     │  - Expiring Fernet chat memory  │
+                          │  - 15-page committed batches    │                                     │  - Conditional followup rewrite │
+                          │  - Resume & chunk_hash reuse    │                                     │  - SQL HNSW+FTS + BM25 RRF/SSE  │
                           └────────────────┬────────────────┘                                     └────────────────┬────────────────┘
                                            │                                                                       │
                                            └───────────────────────────────┬───────────────────────────────────────┘
                                                                            ▼
                                                         ┌─────────────────────────────────────┐
-                                                        │  Local ChromaDB (per-client dir)    │
-                                                        │  backend/data/vector_db/<client_id> │
+                                                        │  PostgreSQL 16 + pgvector           │
+                                                        │  tenants, api_keys, documents,      │
+                                                        │  document_chunks (vector+tsvector), │
+                                                        │  products, ingest_jobs, sessions    │
                                                         └─────────────────────────────────────┘
 ```
 
 ## Components
 
-### 1. API Layer (`backend/api/`)
-- **`backend/api/main.py`**: Initializes FastAPI with `lifespan` startup checks, `CORSMiddleware` from `Settings.allowed_origins_list`, `/ingest` and `/chat` routers, `/health`, `/`, and safe error handlers.
-- **`backend/api/middleware/auth.py`**: Reads `X-API-Key` and validates it against `Settings.api_key` using constant-time `hmac.compare_digest`.
-- **`backend/api/models/schemas.py`**: Pydantic models (`IngestRequest`, `IngestResponse`, `ChatRequest`, `ChatResponse`, `ErrorResponse`).
-- **`backend/api/routes/ingest.py`**: `POST /ingest` — calls `index_website_data()`.
-- **`backend/api/routes/chat.py`**: `POST /chat` — calls `get_chatbot_response()`.
+### 1. API Layer, Auth & Security (`backend/api/`, `backend/core/`)
+- **`backend/api/main.py`**: Initializes FastAPI with `lifespan` checks, hourly expired-session cleanup (`_session_cleanup_loop`), tracked background ingestion task cleanup, `slowapi` rate-limit exception handling, `CORSMiddleware`, `public_widget_cors_middleware`, and deep `GET /health` checking Postgres + `pgvector`.
+- **`backend/api/middleware/auth.py`**:
+  - `require_admin_key`: Constant-time `hmac.compare_digest` check against master `Settings.api_key` for `/api/v1/admin/*`.
+  - `require_tenant_key` + `enforce_tenant_ownership`: Validates hashed `sk_live_...` keys from `api_keys` and blocks cross-tenant access (`403`).
+  - `verify_widget_origin`: Validates `Origin`/`Referer` against `tenant.allowed_domains` for `/api/v1/public/*`.
+- **`backend/core/ssrf.py`**: Blocks non-HTTP(S) schemes, embedded credentials, internal hostnames (`localhost`, `*.local`, `*.internal`, metadata endpoints), and private/loopback/link-local/IPv4-mapped IPv6 addresses across initial URLs, redirects, sitemaps, and optional Playwright subrequests.
+- **`backend/core/crypto.py`**: Fernet (`cryptography`) app-layer encryption (`fernet:v1:` prefix) for `chat_messages.content`.
+- **`backend/core/rate_limit.py`**: Per-IP and per-tenant `slowapi` rate limiting protecting Gemini quota.
+- **`backend/core/security.py`**: `sk_live_...` key generation, SHA-256 hashing, and strict `Origin` domain/wildcard matching.
+- **`backend/api/routes/`**: `admin.py` (`/api/v1/admin/*` including tenant list & data wipe), `public.py` (`/api/v1/public/*` including SSE streaming & session clear), `ingest.py` (`202` async `/api/v1/ingest` + `GET /{job_id}`), and `chat.py` (`/api/v1/chat` with `session_id` + SSE `stream`).
 
-### 2. Core & Validation (`backend/core/`)
-- **`backend/core/config.py`**: `pydantic_settings.BaseSettings` loading root `.env` (Gemini chat/embedding models, `EMBEDDING_DIMENSION`, `EMBEDDING_TPM_BUDGET`, `VECTOR_DB_PATH`).
-- **`backend/core/validation.py`**: Strict `client_id` regex validation (`^[a-zA-Z0-9_-]{1,64}$`) preventing path traversal.
+### 2. Persistence & Migrations (`backend/db/`, `backend/repositories/`, `backend/migrations/`)
+- **`backend/db/models.py`**: SQLAlchemy 2.0 ORM models for `tenants`, `api_keys`, `ingest_jobs` (with `total_urls`, `pages_skipped`), `documents`, `document_chunks` (`Vector(768)` HNSW + generated `TSVECTOR` GIN + `chunk_hash` index), `products`, `chat_sessions` (with `expires_at` TTL), and `chat_messages`.
+- **`backend/db/session.py`**: Async SQLAlchemy `AsyncEngine` (`asyncpg`) and `get_db_session()` dependency.
+- **`backend/repositories/rag_repository.py`**: `RAGRepository` protocol and `PostgresRAGRepository` handling tenant/API key management, resumable batch commits (`save_batch_pages`), `chunk_hash` embedding reuse, `ingest_jobs` progress tracking, encrypted expiring chat sessions, and SQL CTE hybrid retrieval (`pgvector` cosine + `tsvector` FTS RRF).
+- **`backend/migrations/`**: Async Alembic migrations (`001_initial_schema.py`, `002_part4_session_ttl_and_job_progress.py`).
 
 ### 3. RAG & AI Services (`backend/services/`)
-- **`llm_client.py`**: `EmbeddingProvider` and `ChatProvider` abstractions backed by `GeminiRestClient` using `httpx` directly against Gemini REST endpoints (`:batchEmbedContents`, `:embedContent`, `:generateContent`). Enforces consistent `RETRIEVAL_DOCUMENT` / `RETRIEVAL_QUERY` task types, sliding-window TPM pacing, and `429`/5xx retries.
-- **`scraper.py`**: Parses pages into `ScrapedPage` objects—extracting `<title>`, `<meta description>`, `<script type="application/ld+json">` (`Product`, `FAQPage`), and normalized product URLs before removing boilerplate and converting HTML to clean Markdown.
-- **`chunker.py`**: Structure-aware Markdown heading splitter creating parent sections (~900 tokens) and overlapping child chunks (~300 tokens) with contextual headers (`[Page | Section | URL]`) plus structured JSON-LD chunks.
-- **`indexer.py`**: Stores `embedding_model` and `embedding_dim` metadata on the tenant's ChromaDB collection, skips unchanged pages via `content_hash`, and scrapes/chunks before replacing live data on `force_reindex=True`.
-- **`chatbot.py`**: Fast-paths simple greetings, verifies embedding model/dimension compatibility, fuses dense Chroma vector results with local pure-Python BM25 scores via Reciprocal Rank Fusion (RRF), deduplicates & expands hits to parent sections, and generates one grounded Gemini response with verified `product_links`.
+- **`llm_client.py`**: `EmbeddingProvider` and `ChatProvider` abstractions backed by `GeminiRestClient` using `httpx` directly against Gemini REST endpoints (`:batchEmbedContents`, `:embedContent`, `:generateContent`, `:streamGenerateContent?alt=sse`) with multi-turn `contents`, `RETRIEVAL_DOCUMENT` / `RETRIEVAL_QUERY` task types, sliding-window TPM pacing, and `429`/5xx retries.
+- **`scraper.py` & `js_renderer.py`**: SSRF-safe HTML-to-Markdown + JSON-LD (`Product`, `FAQPage`) extraction with bounded manual redirect validation (`_safe_get`), sitemap `<lastmod>` parsing, e-commerce URL noise filtering, and optional Playwright SPA fallback (`ENABLE_PLAYWRIGHT_FALLBACK`).
+- **`chunker.py`**: Structure-aware Markdown heading splitter creating parent sections (~900 tokens) and overlapping child chunks (~300 tokens) with contextual headers plus structured JSON-LD chunks.
+- **`indexer.py` & `ingest_runner.py`**: `ingest_runner.py` orchestrates resumable batch-committed background jobs (`INGEST_BATCH_SIZE=15`), `<lastmod>` / resume pre-filtering, live progress updates, and safe `force_reindex` watermark cleanup.
+- **`chatbot.py`**: Fast-paths greetings, manages expiring encrypted `chat_sessions` / `chat_messages`, conditionally rewrites ambiguous follow-ups, runs Postgres hybrid search + BM25 RRF + parent expansion, and supports both JSON and SSE streaming (`stream_chat_with_session`).
 
-### 4. Widget (`widget/rag-chat-widget.umd.js`)
-- Self-contained IIFE script served by Nginx (`docker/widget.Dockerfile`, `docker/nginx.conf`).
-- Reads `window.RAGChatBot` (`apiUrl`, `clientId`) and calls `POST {apiUrl}/chat` without an `X-API-Key`.
+### 4. Widget (`widget/src/` → `widget/rag-chat-widget.umd.js`)
+- Vite + TypeScript source (`config.ts`, `api.ts`, `storage.ts`, `format.ts`, `styles.ts`, `widget.ts`, `index.ts`) compiled to a single self-contained UMD bundle (`widget/rag-chat-widget.umd.js`).
+- Served either directly by FastAPI (`GET /widget/rag-chat-widget.umd.js`) or by Nginx (`docker/widget.Dockerfile`, `docker/nginx.conf`).
+- Mounts inside real Shadow DOM (`attachShadow({ mode: "open" })`), hydrates branding from `GET /api/v1/public/widget-config/{client_id}`, persists `session_id`, streams SSE tokens from `POST /api/v1/public/chat`, renders clickable product cards, and supports inline retry + session reset (`DELETE /api/v1/public/sessions/{session_id}`).
 
 ## Remaining Roadmap Items
 
-See [ROADMAP.md](ROADMAP.md) for the next planned phases (PostgreSQL + `pgvector` migration, per-tenant keys + domain-locked public widget endpoint, async ingestion queue, session memory, and Shadow DOM widget rebuild).
+See [ROADMAP.md](ROADMAP.md) for the next planned phases (bounded agentic RAG + lead capture, Admin Dashboard UI, and CI/CD).
