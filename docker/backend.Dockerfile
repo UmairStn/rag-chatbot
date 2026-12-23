@@ -10,6 +10,7 @@ COPY backend/requirements.txt /app/requirements.txt
 RUN pip install --no-cache-dir -r /app/requirements.txt
 
 COPY backend/ /app/backend/
+COPY widget/rag-chat-widget.umd.js /app/widget/rag-chat-widget.umd.js
 
 WORKDIR /app/backend
 

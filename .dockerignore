@@ -7,6 +7,8 @@ __pycache__
 **/*.pyo
 **/*.pyd
 frontend/node_modules
+widget/node_modules
+**/node_modules
 frontend/dist
 frontend/.vite
 backend/.env

@@ -1,0 +1,19 @@
+{
+  "name": "rag-chat-widget",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Shadow DOM embeddable RAG chatbot widget with SSE streaming and tenant branding.",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "jsdom": "^26.1.0",
+    "typescript": "^5.8.2",
+    "vite": "^6.2.0",
+    "vitest": "^3.0.9"
+  }
+}
