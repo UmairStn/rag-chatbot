@@ -1,46 +1,93 @@
-"""Chat endpoint - POST /chat."""
+"""Authenticated tenant chat endpoints - multi-turn memory and optional SSE streaming."""
 
+from __future__ import annotations
+
+import json
 import logging
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi.responses import StreamingResponse
 
-from api.middleware.auth import APIKeyValidator, API_KEY_HEADER
+from api.middleware.auth import enforce_tenant_ownership, require_tenant_key
 from api.models.schemas import ChatRequest, ChatResponse
-from services.chatbot import get_chatbot_response
+from core.config import get_settings
+from core.rate_limit import (
+    _is_rate_limit_disabled,
+    get_api_key_or_ip_rate_key,
+    limiter,
+)
+from repositories.rag_repository import AuthenticatedTenant, RAGRepository, get_rag_repository
+from services.chatbot import chat_with_session, stream_chat_with_session
 from services.llm_client import GeminiAPIError
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/chat", tags=["Chat"])
+router = APIRouter(prefix="/api/v1/chat", tags=["Chat"])
+legacy_router = APIRouter(prefix="/chat", tags=["Chat (Legacy)"], deprecated=True)
 
 
-@router.post(
-    "",
-    response_model=ChatResponse,
-    summary="Chat with RAG bot",
-    description="Submit a query to get a Gemini-powered answer grounded in the tenant's indexed website content.",
-)
-async def chat(
-    request: ChatRequest,
-    api_key: str = Depends(API_KEY_HEADER),
+def _format_sse_event(event_name: str, payload: dict) -> str:
+    return f"event: {event_name}\ndata: {json.dumps(payload)}\n\n"
+
+
+async def _handle_chat(
+    body: ChatRequest,
+    auth_tenant: AuthenticatedTenant,
+    repo: RAGRepository,
 ):
-    """Chat with the RAG-powered chatbot."""
-    await APIKeyValidator.verify_api_key(api_key)
-
-    if not request.query or not request.client_id:
+    if not body.query or not body.client_id:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="query and client_id are required",
         )
 
+    tenant_slug = enforce_tenant_ownership(auth_tenant, body.client_id)
+
+    if body.stream:
+        async def event_stream():
+            try:
+                async for item in stream_chat_with_session(
+                    body.query,
+                    tenant_slug,
+                    session_id=body.session_id,
+                    repo=repo,
+                ):
+                    yield _format_sse_event(item["event"], item["data"])
+            except ValueError as exc:
+                yield _format_sse_event("error", {"message": str(exc)})
+            except GeminiAPIError as exc:
+                logger.error("Gemini API error during streaming chat: %s", exc)
+                yield _format_sse_event(
+                    "error",
+                    {"message": "AI service is temporarily unavailable. Please try again."},
+                )
+            except Exception as exc:
+                logger.exception("Unexpected streaming chat error for %s: %s", tenant_slug, exc)
+                yield _format_sse_event(
+                    "error",
+                    {"message": "Sorry, I'm temporarily unavailable. Please try again."},
+                )
+
+        return StreamingResponse(
+            event_stream(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
     try:
-        answer, product_links = get_chatbot_response(request.query, request.client_id)
+        answer, product_links, resolved_session_id = await chat_with_session(
+            body.query,
+            tenant_slug,
+            session_id=body.session_id,
+            repo=repo,
+        )
 
         return ChatResponse(
             status="success",
             answer=answer,
             product_links=product_links if product_links else None,
-            client_id=request.client_id,
+            client_id=tenant_slug,
+            session_id=resolved_session_id,
         )
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
@@ -51,8 +98,49 @@ async def chat(
             detail="AI service is temporarily unavailable. Please try again in a moment.",
         ) from exc
     except Exception as exc:
-        logger.exception("Unexpected chat error for client %s: %s", request.client_id, exc)
+        logger.exception("Unexpected chat error for client %s: %s", tenant_slug, exc)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Sorry, I'm temporarily unavailable. Please try again in a moment.",
         ) from exc
+
+
+@router.post(
+    "",
+    response_model=ChatResponse,
+    summary="Chat with RAG bot",
+    description="Supports multi-turn session_id memory and optional SSE streaming (stream=true).",
+)
+@limiter.limit(
+    lambda: get_settings().rate_limit_chat,
+    key_func=get_api_key_or_ip_rate_key,
+    exempt_when=_is_rate_limit_disabled,
+)
+async def chat_v1(
+    request: Request,
+    body: ChatRequest,
+    auth_tenant: AuthenticatedTenant = Depends(require_tenant_key),
+    repo: RAGRepository = Depends(get_rag_repository),
+):
+    """Chat with the RAG-powered chatbot (authenticated tenant)."""
+    return await _handle_chat(body, auth_tenant, repo)
+
+
+@legacy_router.post(
+    "",
+    response_model=ChatResponse,
+    summary="Chat with RAG bot (deprecated; use /api/v1/chat)",
+)
+@limiter.limit(
+    lambda: get_settings().rate_limit_chat,
+    key_func=get_api_key_or_ip_rate_key,
+    exempt_when=_is_rate_limit_disabled,
+)
+async def chat_legacy(
+    request: Request,
+    body: ChatRequest,
+    auth_tenant: AuthenticatedTenant = Depends(require_tenant_key),
+    repo: RAGRepository = Depends(get_rag_repository),
+):
+    """Deprecated alias for POST /api/v1/chat."""
+    return await _handle_chat(body, auth_tenant, repo)

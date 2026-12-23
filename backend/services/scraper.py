@@ -11,17 +11,22 @@ Extracts:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 import hashlib
 import json
 import logging
 import re
 import time
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import urljoin, urlparse
 import xml.etree.ElementTree as ET
 
 from bs4 import BeautifulSoup, NavigableString, Tag
 import httpx
+
+from core.config import get_settings
+from core.ssrf import validate_safe_url
+from services.js_renderer import needs_js_rendering, render_page_html
 
 logger = logging.getLogger(__name__)
 
@@ -43,8 +48,19 @@ SKIP_URL_PATTERNS = (
     "#",
     "?sort=",
     "?filter=",
+    "?page=",
+    "?currency=",
+    "?orderby=",
+    "?add-to-cart=",
     "&utm_",
     "utm_",
+    "/cart",
+    "/checkout",
+    "/account",
+    "/login",
+    "/register",
+    "/wishlist",
+    "/search",
     "logout",
     "cart/delete",
 )
@@ -364,29 +380,117 @@ def parse_html_to_page(html: str, url: str) -> ScrapedPage:
     )
 
 
-def scrape_website(website_url: str, client: httpx.Client | None = None) -> ScrapedPage:
+def _resolve_url_validator(
+    http: httpx.Client,
+    url_validator: Callable[[str], str] | None,
+) -> Callable[[str], str]:
+    if url_validator is not None:
+        return url_validator
+    # When offline tests inject httpx.MockTransport, validate scheme/host/IPs without live DNS lookups
+    is_mock_transport = isinstance(getattr(http, "_transport", None), httpx.MockTransport)
+    return lambda target: validate_safe_url(target, check_dns=not is_mock_transport)
+
+
+def _safe_get(
+    http: httpx.Client,
+    url: str,
+    validator: Callable[[str], str],
+    max_redirects: int = 5,
+) -> httpx.Response:
+    current_url = validator(url)
+    for _ in range(max_redirects + 1):
+        response = http.get(current_url, follow_redirects=False)
+        if response.is_redirect and "location" in response.headers:
+            next_url = urljoin(str(response.url), response.headers["location"])
+            current_url = validator(next_url)
+            continue
+        return response
+    raise httpx.TooManyRedirects(f"Exceeded {max_redirects} redirects while fetching {url}")
+
+
+def scrape_website(
+    website_url: str,
+    client: httpx.Client | None = None,
+    url_validator: Callable[[str], str] | None = None,
+    render_js: bool = False,
+) -> ScrapedPage:
     """Scrape a single website URL and return a structured ScrapedPage."""
     owns_client = client is None
-    http = client or httpx.Client(headers=DEFAULT_HEADERS, timeout=15.0, follow_redirects=True)
+    http = client or httpx.Client(headers=DEFAULT_HEADERS, timeout=15.0, follow_redirects=False)
+    validator = _resolve_url_validator(http, url_validator)
     try:
-        response = http.get(website_url)
+        response = _safe_get(http, website_url, validator=validator)
         response.raise_for_status()
-        return parse_html_to_page(response.text, str(response.url))
+        final_url = str(response.url)
+        page = parse_html_to_page(response.text, final_url)
+
+        if (render_js or get_settings().enable_playwright_fallback) and needs_js_rendering(
+            response.text, page.markdown
+        ):
+            rendered_html = render_page_html(final_url, url_validator=validator)
+            if rendered_html:
+                rendered_page = parse_html_to_page(rendered_html, final_url)
+                if len(rendered_page.markdown) > len(page.markdown) or rendered_page.json_ld_items:
+                    return rendered_page
+
+        return page
     finally:
         if owns_client:
             http.close()
 
 
-def fetch_sitemap_urls(base_url: str, client: httpx.Client | None = None) -> list[str]:
-    """Fetch and parse sitemap.xml (including sitemapindex) to extract page URLs."""
-    owns_client = client is None
-    http = client or httpx.Client(headers=DEFAULT_HEADERS, timeout=15.0, follow_redirects=True)
+def _parse_lastmod(raw_value: str | None) -> datetime | None:
+    if not raw_value or not raw_value.strip():
+        return None
+    cleaned = raw_value.strip()
+    if cleaned.endswith("Z"):
+        cleaned = cleaned[:-1] + "+00:00"
     try:
-        parsed_url = urlparse(base_url)
+        dt = datetime.fromisoformat(cleaned)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt
+    except ValueError:
+        return None
+
+
+def _extract_sitemap_entries_from_root(
+    root: ET.Element,
+    namespaces: dict[str, str],
+) -> list[tuple[str, datetime | None]]:
+    entries: list[tuple[str, datetime | None]] = []
+    url_nodes = root.findall(".//ns:url", namespaces) or root.findall(".//url")
+    for node in url_nodes:
+        loc_el = node.find("ns:loc", namespaces)
+        if loc_el is None:
+            loc_el = node.find("loc")
+        if loc_el is None or not loc_el.text:
+            continue
+        loc = loc_el.text.strip()
+        mod_el = node.find("ns:lastmod", namespaces)
+        if mod_el is None:
+            mod_el = node.find("lastmod")
+        lastmod = _parse_lastmod(mod_el.text if mod_el is not None else None)
+        entries.append((loc, lastmod))
+    return entries
+
+
+def fetch_sitemap_entries(
+    base_url: str,
+    client: httpx.Client | None = None,
+    url_validator: Callable[[str], str] | None = None,
+) -> list[tuple[str, datetime | None]]:
+    """Fetch and parse sitemap.xml returning (url, optional_lastmod) tuples."""
+    owns_client = client is None
+    http = client or httpx.Client(headers=DEFAULT_HEADERS, timeout=15.0, follow_redirects=False)
+    validator = _resolve_url_validator(http, url_validator)
+    try:
+        safe_base = validator(base_url)
+        parsed_url = urlparse(safe_base)
         sitemap_url = f"{parsed_url.scheme}://{parsed_url.netloc}/sitemap.xml"
         logger.info("Fetching sitemap from: %s", sitemap_url)
 
-        response = http.get(sitemap_url)
+        response = _safe_get(http, sitemap_url, validator=validator)
         response.raise_for_status()
 
         root = ET.fromstring(response.content)
@@ -394,24 +498,22 @@ def fetch_sitemap_urls(base_url: str, client: httpx.Client | None = None) -> lis
 
         sitemap_links = root.findall(".//ns:sitemap/ns:loc", namespaces) or root.findall(".//sitemap/loc")
         if sitemap_links:
-            all_urls: list[str] = []
+            all_entries: list[tuple[str, datetime | None]] = []
             for elem in sitemap_links:
                 child_url = (elem.text or "").strip()
                 if not child_url:
                     continue
                 try:
-                    child_resp = http.get(child_url)
+                    child_resp = _safe_get(http, child_url, validator=validator)
                     child_resp.raise_for_status()
                     child_root = ET.fromstring(child_resp.content)
-                    locs = child_root.findall(".//ns:url/ns:loc", namespaces) or child_root.findall(".//url/loc")
-                    all_urls.extend((loc.text or "").strip() for loc in locs if loc.text)
-                except (httpx.HTTPError, ET.ParseError) as exc:
+                    all_entries.extend(_extract_sitemap_entries_from_root(child_root, namespaces))
+                except (httpx.HTTPError, ET.ParseError, ValueError) as exc:
                     logger.warning("Failed child sitemap %s: %s", child_url, exc)
-            return all_urls
+            return all_entries
 
-        locs = root.findall(".//ns:url/ns:loc", namespaces) or root.findall(".//url/loc")
-        return [(loc.text or "").strip() for loc in locs if loc.text]
-    except (httpx.HTTPError, ET.ParseError) as exc:
+        return _extract_sitemap_entries_from_root(root, namespaces)
+    except (httpx.HTTPError, ET.ParseError, ValueError) as exc:
         logger.warning("Could not fetch/parse sitemap for %s: %s", base_url, exc)
         return []
     finally:
@@ -419,13 +521,33 @@ def fetch_sitemap_urls(base_url: str, client: httpx.Client | None = None) -> lis
             http.close()
 
 
-def filter_product_pages(urls: list[str]) -> list[str]:
-    """Filter out invalid, tracking, or duplicate-prone URLs."""
+def fetch_sitemap_urls(
+    base_url: str,
+    client: httpx.Client | None = None,
+    url_validator: Callable[[str], str] | None = None,
+) -> list[str]:
+    """Fetch and parse sitemap.xml (including sitemapindex) to extract page URLs."""
+    return [loc for loc, _ in fetch_sitemap_entries(base_url, client=client, url_validator=url_validator)]
+
+
+def filter_product_pages(
+    urls: list[str],
+    include_paths: list[str] | None = None,
+    exclude_paths: list[str] | None = None,
+) -> list[str]:
+    """Filter out invalid, tracking, excluded, or duplicate-prone URLs."""
+    inc = [p.strip().lower() for p in (include_paths or []) if p and p.strip()]
+    exc = [p.strip().lower() for p in (exclude_paths or []) if p and p.strip()]
     filtered: list[str] = []
     seen: set[str] = set()
     for url in urls:
         url_lower = url.lower()
         if any(pattern in url_lower for pattern in SKIP_URL_PATTERNS):
+            continue
+        parsed_path = (urlparse(url).path or "/").lower()
+        if inc and not any(pattern in parsed_path for pattern in inc):
+            continue
+        if exc and any(pattern in parsed_path for pattern in exc):
             continue
         if url not in seen:
             seen.add(url)
@@ -438,6 +560,8 @@ def scrape_multiple_urls(
     rate_limit_delay: float = 0.5,
     max_urls: int = 50,
     client: httpx.Client | None = None,
+    url_validator: Callable[[str], str] | None = None,
+    render_js: bool = False,
 ) -> dict[str, ScrapedPage]:
     """Scrape multiple URLs safely, skipping failed or empty pages."""
     if len(urls) > max_urls:
@@ -445,13 +569,14 @@ def scrape_multiple_urls(
         urls = urls[:max_urls]
 
     owns_client = client is None
-    http = client or httpx.Client(headers=DEFAULT_HEADERS, timeout=15.0, follow_redirects=True)
+    http = client or httpx.Client(headers=DEFAULT_HEADERS, timeout=15.0, follow_redirects=False)
+    validator = _resolve_url_validator(http, url_validator)
     pages: dict[str, ScrapedPage] = {}
 
     try:
         for idx, url in enumerate(urls, 1):
             try:
-                page = scrape_website(url, client=http)
+                page = scrape_website(url, client=http, url_validator=validator, render_js=render_js)
                 if page.markdown or page.json_ld_items:
                     pages[page.url] = page
                 else:
@@ -475,12 +600,14 @@ def scrape_website_sitemap(
     rate_limit_delay: float = 0.5,
     max_urls: int = 50,
     client: httpx.Client | None = None,
+    url_validator: Callable[[str], str] | None = None,
+    render_js: bool = False,
 ) -> dict[str, ScrapedPage]:
     """Scrape a website using sitemap.xml, falling back to single-URL scrape if absent."""
-    urls = fetch_sitemap_urls(base_url, client=client)
+    urls = fetch_sitemap_urls(base_url, client=client, url_validator=url_validator)
     if not urls:
         logger.info("No sitemap URLs found for %s; falling back to single page.", base_url)
-        page = scrape_website(base_url, client=client)
+        page = scrape_website(base_url, client=client, url_validator=url_validator, render_js=render_js)
         return {page.url: page} if (page.markdown or page.json_ld_items) else {}
 
     filtered = filter_product_pages(urls)
@@ -491,4 +618,6 @@ def scrape_website_sitemap(
         rate_limit_delay=rate_limit_delay,
         max_urls=max_urls,
         client=client,
+        url_validator=url_validator,
+        render_js=render_js,
     )

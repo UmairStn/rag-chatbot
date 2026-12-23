@@ -154,3 +154,40 @@ def test_generate_raises_on_empty_candidates():
 
     with pytest.raises(GeminiAPIError, match="no candidates"):
         client.generate("System", "Question")
+
+
+@pytest.mark.asyncio
+async def test_stream_generate_parses_gemini_sse_deltas():
+    sse_body = (
+        'data: {"candidates":[{"content":{"parts":[{"text":"Hello "}]}}]}\n\n'
+        'data: {"candidates":[{"content":{"parts":[{"text":"world!"}]}}]}\n\n'
+        "data: [DONE]\n\n"
+    )
+
+    async def async_handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path.endswith(":streamGenerateContent")
+        assert request.url.params.get("alt") == "sse"
+        body = json.loads(request.content.decode("utf-8"))
+        assert len(body["contents"]) == 3  # 2 history turns + current user turn
+        return httpx.Response(200, text=sse_body)
+
+    async_client = httpx.AsyncClient(transport=httpx.MockTransport(async_handler))
+    client = GeminiRestClient(
+        api_key="test-key",
+        async_http_client=async_client,
+    )
+    try:
+        deltas: list[str] = []
+        async for chunk in client.stream_generate(
+            system_prompt="Be concise",
+            user_message="Follow up",
+            history=[
+                {"role": "user", "content": "Hi"},
+                {"role": "assistant", "content": "Hello!"},
+            ],
+        ):
+            deltas.append(chunk)
+        assert deltas == ["Hello ", "world!"]
+    finally:
+        await client.aclose()
+        client.close()

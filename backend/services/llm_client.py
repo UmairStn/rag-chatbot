@@ -12,7 +12,10 @@ Designed for Google AI Studio free-tier friendliness:
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+import asyncio
 from collections import deque
+from collections.abc import AsyncIterator
+import json
 import logging
 import time
 from typing import Callable
@@ -67,8 +70,33 @@ class ChatProvider(ABC):
         """Configured chat model identifier."""
 
     @abstractmethod
-    def generate(self, system_prompt: str, user_message: str, temperature: float = 0.2) -> str:
-        """Generate a chat response from system instructions and user input."""
+    def generate(
+        self,
+        system_prompt: str,
+        user_message: str,
+        temperature: float = 0.2,
+        history: list[dict[str, str]] | None = None,
+        max_output_tokens: int | None = None,
+    ) -> str:
+        """Generate a chat response from system instructions, optional history, and user input."""
+
+    async def stream_generate(
+        self,
+        system_prompt: str,
+        user_message: str,
+        temperature: float = 0.2,
+        history: list[dict[str, str]] | None = None,
+    ) -> AsyncIterator[str]:
+        """Stream text tokens asynchronously (defaults to single-chunk fallback)."""
+        text = await asyncio.to_thread(
+            self.generate,
+            system_prompt,
+            user_message,
+            temperature,
+            history,
+        )
+        if text:
+            yield text
 
 
 def _normalize_model_path(model: str) -> str:
@@ -94,6 +122,7 @@ class GeminiRestClient(EmbeddingProvider, ChatProvider):
         embedding_dimension: int = 768,
         tpm_budget: int = 25000,
         http_client: httpx.Client | None = None,
+        async_http_client: httpx.AsyncClient | None = None,
         max_retries: int = 4,
         base_retry_delay: float = 1.5,
         clock_fn: Callable[[], float] = time.monotonic,
@@ -115,6 +144,8 @@ class GeminiRestClient(EmbeddingProvider, ChatProvider):
         self._client = http_client or httpx.Client(
             timeout=httpx.Timeout(60.0, connect=10.0)
         )
+        self._owns_async_client = async_http_client is None
+        self._async_client = async_http_client
         # Sliding 60s window of (timestamp, tokens) for free-tier TPM pacing
         self._token_window: deque[tuple[float, int]] = deque()
 
@@ -133,6 +164,18 @@ class GeminiRestClient(EmbeddingProvider, ChatProvider):
     def close(self) -> None:
         if self._owns_client:
             self._client.close()
+
+    async def aclose(self) -> None:
+        if self._owns_async_client and self._async_client is not None:
+            await self._async_client.aclose()
+            self._async_client = None
+
+    def _get_async_client(self) -> httpx.AsyncClient:
+        if self._async_client is None:
+            self._async_client = httpx.AsyncClient(
+                timeout=httpx.Timeout(60.0, connect=10.0)
+            )
+        return self._async_client
 
     def _headers(self) -> dict[str, str]:
         return {
@@ -287,13 +330,48 @@ class GeminiRestClient(EmbeddingProvider, ChatProvider):
             raise GeminiAPIError("Gemini query embedding response missing vector values")
         return values
 
-    def generate(self, system_prompt: str, user_message: str, temperature: float = 0.2) -> str:
-        url = f"{GEMINI_API_BASE}/{self._chat_model}:generateContent"
-        payload = {
+    @staticmethod
+    def _build_chat_payload(
+        system_prompt: str,
+        user_message: str,
+        temperature: float,
+        history: list[dict[str, str]] | None = None,
+        max_output_tokens: int | None = None,
+    ) -> dict:
+        contents: list[dict] = []
+        for turn in history or []:
+            role = "model" if turn.get("role") in ("assistant", "model") else "user"
+            text = str(turn.get("content") or "").strip()
+            if text:
+                contents.append({"role": role, "parts": [{"text": text}]})
+        contents.append({"role": "user", "parts": [{"text": user_message}]})
+
+        gen_cfg: dict[str, object] = {"temperature": temperature}
+        if max_output_tokens is not None:
+            gen_cfg["maxOutputTokens"] = max_output_tokens
+
+        return {
             "systemInstruction": {"parts": [{"text": system_prompt}]},
-            "contents": [{"role": "user", "parts": [{"text": user_message}]}],
-            "generationConfig": {"temperature": temperature},
+            "contents": contents,
+            "generationConfig": gen_cfg,
         }
+
+    def generate(
+        self,
+        system_prompt: str,
+        user_message: str,
+        temperature: float = 0.2,
+        history: list[dict[str, str]] | None = None,
+        max_output_tokens: int | None = None,
+    ) -> str:
+        url = f"{GEMINI_API_BASE}/{self._chat_model}:generateContent"
+        payload = self._build_chat_payload(
+            system_prompt=system_prompt,
+            user_message=user_message,
+            temperature=temperature,
+            history=history,
+            max_output_tokens=max_output_tokens,
+        )
         data = self._post_with_retry(url, payload)
         candidates = data.get("candidates") or []
         if not candidates:
@@ -307,6 +385,73 @@ class GeminiRestClient(EmbeddingProvider, ChatProvider):
             finish_reason = candidates[0].get("finishReason", "UNKNOWN")
             raise GeminiAPIError(f"Gemini returned empty text (finishReason={finish_reason})")
         return answer
+
+    async def stream_generate(
+        self,
+        system_prompt: str,
+        user_message: str,
+        temperature: float = 0.2,
+        history: list[dict[str, str]] | None = None,
+    ) -> AsyncIterator[str]:
+        url = f"{GEMINI_API_BASE}/{self._chat_model}:streamGenerateContent?alt=sse"
+        payload = self._build_chat_payload(
+            system_prompt=system_prompt,
+            user_message=user_message,
+            temperature=temperature,
+            history=history,
+        )
+        async_client = self._get_async_client()
+
+        for attempt in range(self._max_retries + 1):
+            try:
+                async with async_client.stream(
+                    "POST", url, headers=self._headers(), json=payload
+                ) as response:
+                    if response.status_code == 200:
+                        async for raw_line in response.aiter_lines():
+                            line = raw_line.strip()
+                            if not line or not line.startswith("data:"):
+                                continue
+                            data_str = line[5:].strip()
+                            if not data_str or data_str == "[DONE]":
+                                continue
+                            try:
+                                chunk = json.loads(data_str)
+                            except json.JSONDecodeError:
+                                continue
+                            candidates = chunk.get("candidates") or []
+                            if not candidates:
+                                continue
+                            parts = candidates[0].get("content", {}).get("parts") or []
+                            for part in parts:
+                                if isinstance(part, dict) and part.get("text"):
+                                    yield str(part["text"])
+                        return
+
+                    body_bytes = await response.aread()
+                    if (
+                        response.status_code in RETRYABLE_STATUS_CODES
+                        and attempt < self._max_retries
+                    ):
+                        retry_after = response.headers.get("Retry-After")
+                        delay = (
+                            min(60.0, float(retry_after))
+                            if retry_after and retry_after.isdigit()
+                            else min(30.0, self._base_retry_delay * (2**attempt))
+                        )
+                        await asyncio.sleep(delay)
+                        continue
+
+                    raise GeminiAPIError(
+                        f"Gemini SSE stream failed ({response.status_code}): {body_bytes.decode('utf-8', 'ignore')[:300]}",
+                        status_code=response.status_code,
+                    )
+            except httpx.RequestError as exc:
+                if attempt < self._max_retries:
+                    delay = min(30.0, self._base_retry_delay * (2**attempt))
+                    await asyncio.sleep(delay)
+                    continue
+                raise GeminiAPIError(f"Network error streaming Gemini API: {exc}") from exc
 
 
 _singleton_client: GeminiRestClient | None = None
@@ -331,5 +476,14 @@ def reset_llm_client() -> None:
     """Close and clear the cached client singleton (useful in tests)."""
     global _singleton_client
     if _singleton_client is not None:
+        _singleton_client.close()
+        _singleton_client = None
+
+
+async def reset_llm_client_async() -> None:
+    """Close sync and async HTTP clients on application shutdown."""
+    global _singleton_client
+    if _singleton_client is not None:
+        await _singleton_client.aclose()
         _singleton_client.close()
         _singleton_client = None

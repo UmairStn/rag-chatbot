@@ -1,27 +1,34 @@
 """
-Hybrid RAG chatbot service.
+Hybrid RAG chatbot service with encrypted expiring multi-turn memory and SSE streaming.
 
 Pipeline:
-1. Validate client_id & handle simple greetings without wasting API quota
-2. Verify Chroma collection & embedding model/dimension compatibility
-3. Run Hybrid Search: dense vector search (RETRIEVAL_QUERY) + local BM25 keyword search
-4. Fuse rankings with Reciprocal Rank Fusion (RRF), deduplicate, and expand to parent sections
-5. Generate one grounded Gemini response with verified product/source links
+1. Validate client_id & load/create expiring chat session (when session_id provided or generated)
+2. Fast-path simple greetings without wasting embedding/LLM quota
+3. Conditionally rewrite ambiguous follow-up queries using recent encrypted history
+4. Run Hybrid Search in PostgreSQL (pgvector cosine + tsvector FTS) + local BM25 RRF
+5. Generate or stream a grounded Gemini response and persist the encrypted turn
 """
 
 from __future__ import annotations
 
+import asyncio
 from collections import Counter
+from collections.abc import AsyncIterator
 import logging
 import math
 import re
 from typing import Any
-
-import chromadb
-from chromadb.config import Settings as ChromaSettings
+import uuid
 
 from core.config import Settings, get_settings
 from core.validation import validate_client_id
+from db.session import get_session_factory
+from repositories.rag_repository import (
+    ChatHistoryTurn,
+    IndexEmbeddingMeta,
+    PostgresRAGRepository,
+    RAGRepository,
+)
 from services.llm_client import ChatProvider, EmbeddingProvider, get_llm_client
 
 logger = logging.getLogger(__name__)
@@ -42,6 +49,48 @@ GREETING_WORDS = {
     "goodbye",
 }
 
+REFERENTIAL_TOKENS = frozenset(
+    {
+        "it",
+        "its",
+        "that",
+        "this",
+        "those",
+        "these",
+        "they",
+        "them",
+        "their",
+        "one",
+        "ones",
+        "first",
+        "second",
+        "third",
+        "last",
+        "former",
+        "latter",
+        "above",
+        "more",
+        "else",
+        "same",
+        "price",
+        "cost",
+        "warranty",
+        "color",
+        "colors",
+        "size",
+        "sizes",
+        "spec",
+        "specs",
+        "shipping",
+    }
+)
+
+REWRITE_SYSTEM_PROMPT = (
+    "Rewrite the follow-up user question into a concise standalone search query using the "
+    "conversation history. Preserve exact product names, SKUs, or topics referenced. "
+    "Return ONLY the standalone query text with no quotes or explanation."
+)
+
 SYSTEM_PROMPT = (
     "You are a helpful, accurate website assistant. Answer the user's question using ONLY "
     "the retrieved website context below.\n"
@@ -60,6 +109,41 @@ def _is_simple_greeting(query: str) -> bool:
 
 def _tokenize(text: str) -> list[str]:
     return re.findall(r"[a-z0-9]+", (text or "").lower())
+
+
+def _needs_contextual_rewrite(query: str, history: list[ChatHistoryTurn]) -> bool:
+    """Return True only when history exists and query looks like an ambiguous follow-up."""
+    if not history:
+        return False
+    tokens = _tokenize(query)
+    if not tokens:
+        return False
+    if any(tok in REFERENTIAL_TOKENS for tok in tokens):
+        return True
+    return len(tokens) <= 5
+
+
+async def _rewrite_followup_query(
+    client: ChatProvider,
+    history: list[ChatHistoryTurn],
+    user_query: str,
+) -> str:
+    """Rewrite a follow-up query into a standalone search query using recent turns."""
+    history_dicts = [{"role": t.role, "content": t.content} for t in history]
+    try:
+        rewritten = await asyncio.to_thread(
+            client.generate,
+            REWRITE_SYSTEM_PROMPT,
+            f"Follow-up question: {user_query}",
+            0.0,
+            history_dicts,
+            64,
+        )
+        cleaned = (rewritten or "").strip().strip('"').strip("'")
+        return cleaned or user_query
+    except Exception as exc:
+        logger.warning("Conditional query rewrite failed; using original query: %s", exc)
+        return user_query
 
 
 def compute_bm25_scores(
@@ -158,8 +242,11 @@ def fuse_and_expand_results(
             continue
         seen_parents.add(dedup_key)
 
-        links_raw = str(meta.get("product_links") or "")
-        links = [u.strip() for u in links_raw.split("|") if u.strip()]
+        links_raw = meta.get("product_links") or ""
+        if isinstance(links_raw, list):
+            links = [str(u).strip() for u in links_raw if str(u).strip()]
+        else:
+            links = [u.strip() for u in str(links_raw).split("|") if u.strip()]
 
         selected.append(
             {
@@ -178,21 +265,18 @@ def fuse_and_expand_results(
     return selected
 
 
-def _verify_collection_compat(
-    collection: chromadb.Collection,
+def _verify_index_compat(
+    meta: IndexEmbeddingMeta,
     embedding_provider: EmbeddingProvider,
 ) -> None:
-    meta = collection.metadata or {}
-    stored_model = meta.get("embedding_model")
-    stored_dim = meta.get("embedding_dim")
-    if stored_model and stored_model != embedding_provider.embedding_model:
+    if meta.embedding_model != embedding_provider.embedding_model:
         raise ValueError(
-            f"Index for this client uses embedding model '{stored_model}', which does not match "
+            f"Index for this client uses embedding model '{meta.embedding_model}', which does not match "
             f"configured '{embedding_provider.embedding_model}'. Re-index with force_reindex=true."
         )
-    if stored_dim and int(stored_dim) != int(embedding_provider.embedding_dimension):
+    if int(meta.embedding_dim) != int(embedding_provider.embedding_dimension):
         raise ValueError(
-            f"Index embedding dimension {stored_dim} does not match configured "
+            f"Index embedding dimension {meta.embedding_dim} does not match configured "
             f"{embedding_provider.embedding_dimension}. Re-index with force_reindex=true."
         )
 
@@ -222,91 +306,325 @@ def _collect_verified_product_links(hits: list[dict[str, Any]], max_links: int =
     return links
 
 
-def get_chatbot_response(
+async def _prepare_rag_turn(
     user_query: str,
     client_id: str,
-    settings: Settings | None = None,
-    llm_client: (EmbeddingProvider & ChatProvider) | None = None,
-    chroma_client: chromadb.ClientAPI | None = None,
-) -> tuple[str, list[str]]:
-    """
-    Answer a user query for a tenant using hybrid Vector + BM25 retrieval and Gemini.
-
-    Returns:
-        tuple: (answer, verified_product_links)
-    """
-    validate_client_id(client_id)
-    if not user_query or not user_query.strip():
-        raise ValueError("Query cannot be empty.")
+    session_id: str | None,
+    cfg: Settings,
+    client: EmbeddingProvider & ChatProvider,
+    repo: RAGRepository,
+) -> dict[str, Any]:
+    """Resolve session, load history, conditionally rewrite, and retrieve grounded hits."""
+    ext_session_id = (session_id or "").strip() or uuid.uuid4().hex
 
     if _is_simple_greeting(user_query):
-        return "Hello! How can I help you today?", []
+        tenant = await repo.get_tenant(client_id)
+        db_session = None
+        if tenant is not None:
+            db_session = await repo.get_or_create_chat_session(
+                tenant.id, ext_session_id, ttl_hours=cfg.session_ttl_hours
+            )
+        return {
+            "is_greeting": True,
+            "tenant": tenant,
+            "db_session": db_session,
+            "external_session_id": ext_session_id,
+            "hits": [],
+            "history": [],
+            "product_links": [],
+        }
 
-    cfg = settings or get_settings()
-    client = llm_client or get_llm_client(cfg)
-
-    if chroma_client is None:
-        client_db_path = cfg.resolved_vector_db_path / client_id
-        chroma_client = chromadb.PersistentClient(
-            path=str(client_db_path),
-            settings=ChromaSettings(anonymized_telemetry=False),
-        )
-
-    try:
-        collection = chroma_client.get_collection(name=client_id)
-    except Exception as exc:
-        raise ValueError(
-            f"No indexed data found for client '{client_id}'. Please ingest a website first."
-        ) from exc
-
-    total_docs = collection.count()
-    if total_docs == 0:
+    tenant = await repo.get_tenant(client_id)
+    if tenant is None:
         raise ValueError(
             f"No indexed data found for client '{client_id}'. Please ingest a website first."
         )
 
-    _verify_collection_compat(collection, client)
+    meta = await repo.get_tenant_embedding_meta(tenant.id)
+    if meta is None:
+        raise ValueError(
+            f"No indexed data found for client '{client_id}'. Please ingest a website first."
+        )
 
-    # 1. Embed query with RETRIEVAL_QUERY taskType
-    query_vector = client.embed_query(user_query)
+    _verify_index_compat(meta, client)
 
-    # 2. Dense vector candidates
-    n_results = min(15, total_docs)
-    vector_res = collection.query(
-        query_embeddings=[query_vector],
-        n_results=n_results,
-        where={"client_id": client_id},
-        include=["distances"],
+    db_session = await repo.get_or_create_chat_session(
+        tenant.id,
+        ext_session_id,
+        ttl_hours=cfg.session_ttl_hours,
     )
-    vector_ranked_ids = (vector_res.get("ids") or [[]])[0]
-
-    # 3. All tenant chunks for local BM25 scoring & parent expansion
-    stored = collection.get(
-        where={"client_id": client_id},
-        include=["documents", "metadatas"],
+    history = await repo.get_recent_chat_messages(
+        tenant.id,
+        db_session.id,
+        limit=cfg.chat_history_window,
+        encryption_key=cfg.chat_encryption_key,
     )
-    all_ids = stored.get("ids") or []
-    all_docs = stored.get("documents") or []
-    all_metas = stored.get("metadatas") or []
+
+    retrieval_query = user_query
+    if _needs_contextual_rewrite(user_query, history):
+        retrieval_query = await _rewrite_followup_query(client, history, user_query)
+
+    query_vector = await asyncio.to_thread(client.embed_query, retrieval_query)
+    candidates = await repo.hybrid_search_candidates(
+        tenant_id=tenant.id,
+        query_text=retrieval_query,
+        query_vector=query_vector,
+        limit=40,
+    )
+    if not candidates:
+        return {
+            "is_greeting": False,
+            "tenant": tenant,
+            "db_session": db_session,
+            "external_session_id": ext_session_id,
+            "hits": [],
+            "history": history,
+            "product_links": [],
+        }
+
+    all_ids = [c.id for c in candidates]
+    all_docs = [c.enriched_text for c in candidates]
+    all_metas = [
+        {
+            "parent_text": c.parent_text,
+            "source_url": c.source_url,
+            "page_title": c.page_title,
+            "section_title": c.section_title,
+            "product_links": c.product_links,
+        }
+        for c in candidates
+    ]
+    vector_ranked_ids = [
+        c.id
+        for c in sorted(
+            [c for c in candidates if c.vector_rank is not None],
+            key=lambda c: c.vector_rank if c.vector_rank is not None else 999999,
+        )
+    ]
 
     hits = fuse_and_expand_results(
         all_ids=all_ids,
         all_docs=all_docs,
         all_metas=all_metas,
         vector_ranked_ids=vector_ranked_ids,
-        query=user_query,
+        query=retrieval_query,
         top_k=5,
     )
+    product_links = _collect_verified_product_links(hits, max_links=5)
+    return {
+        "is_greeting": False,
+        "tenant": tenant,
+        "db_session": db_session,
+        "external_session_id": ext_session_id,
+        "hits": hits,
+        "history": history,
+        "product_links": product_links,
+    }
 
+
+async def _persist_turn(
+    repo: RAGRepository,
+    cfg: Settings,
+    prepared: dict[str, Any],
+    user_query: str,
+    answer: str,
+) -> None:
+    tenant = prepared.get("tenant")
+    db_session = prepared.get("db_session")
+    if tenant is None or db_session is None:
+        return
+    sources = [
+        {
+            "source_url": h.get("source_url", ""),
+            "page_title": h.get("page_title", ""),
+            "section_title": h.get("section_title", ""),
+        }
+        for h in prepared.get("hits") or []
+    ]
+    await repo.append_chat_turn(
+        tenant_id=tenant.id,
+        session_id=db_session.id,
+        user_text=user_query,
+        assistant_text=answer,
+        sources=sources,
+        product_links=prepared.get("product_links") or [],
+        encryption_key=cfg.chat_encryption_key,
+    )
+
+
+async def chat_with_session(
+    user_query: str,
+    client_id: str,
+    session_id: str | None = None,
+    settings: Settings | None = None,
+    llm_client: (EmbeddingProvider & ChatProvider) | None = None,
+    repo: RAGRepository | None = None,
+) -> tuple[str, list[str], str]:
+    """Answer a user query with expiring encrypted multi-turn memory."""
+    validate_client_id(client_id)
+    if not user_query or not user_query.strip():
+        raise ValueError("Query cannot be empty.")
+
+    cfg = settings or get_settings()
+    client = llm_client or get_llm_client(cfg)
+
+    if repo is None:
+        session_factory = get_session_factory(cfg)
+        async with session_factory() as session:
+            return await chat_with_session(
+                user_query=user_query,
+                client_id=client_id,
+                session_id=session_id,
+                settings=cfg,
+                llm_client=client,
+                repo=PostgresRAGRepository(session),
+            )
+
+    prepared = await _prepare_rag_turn(
+        user_query=user_query,
+        client_id=client_id,
+        session_id=session_id,
+        cfg=cfg,
+        client=client,
+        repo=repo,
+    )
+    ext_session_id = prepared["external_session_id"]
+
+    if prepared["is_greeting"]:
+        answer = "Hello! How can I help you today?"
+        await _persist_turn(repo, cfg, prepared, user_query, answer)
+        return answer, [], ext_session_id
+
+    hits = prepared["hits"]
     if not hits:
-        return (
-            "I couldn't find relevant information in the indexed website content to answer that.",
-            [],
-        )
+        answer = "I couldn't find relevant information in the indexed website content to answer that."
+        await _persist_turn(repo, cfg, prepared, user_query, answer)
+        return answer, [], ext_session_id
 
     context_block = _format_context_block(hits)
     system_prompt = SYSTEM_PROMPT.format(context=context_block)
-    answer = client.generate(system_prompt=system_prompt, user_message=user_query)
+    history_dicts = [{"role": t.role, "content": t.content} for t in prepared["history"]]
+    answer = await asyncio.to_thread(
+        client.generate,
+        system_prompt,
+        user_query,
+        0.2,
+        history_dicts,
+    )
+    await _persist_turn(repo, cfg, prepared, user_query, answer)
+    return answer, prepared["product_links"], ext_session_id
 
-    product_links = _collect_verified_product_links(hits, max_links=5)
+
+async def stream_chat_with_session(
+    user_query: str,
+    client_id: str,
+    session_id: str | None = None,
+    settings: Settings | None = None,
+    llm_client: (EmbeddingProvider & ChatProvider) | None = None,
+    repo: RAGRepository | None = None,
+) -> AsyncIterator[dict[str, Any]]:
+    """Yield SSE events ('meta', 'token', 'done') for a grounded multi-turn chat."""
+    validate_client_id(client_id)
+    if not user_query or not user_query.strip():
+        raise ValueError("Query cannot be empty.")
+
+    cfg = settings or get_settings()
+    client = llm_client or get_llm_client(cfg)
+
+    if repo is None:
+        session_factory = get_session_factory(cfg)
+        async with session_factory() as session:
+            async for event in stream_chat_with_session(
+                user_query=user_query,
+                client_id=client_id,
+                session_id=session_id,
+                settings=cfg,
+                llm_client=client,
+                repo=PostgresRAGRepository(session),
+            ):
+                yield event
+            return
+
+    prepared = await _prepare_rag_turn(
+        user_query=user_query,
+        client_id=client_id,
+        session_id=session_id,
+        cfg=cfg,
+        client=client,
+        repo=repo,
+    )
+    ext_session_id = prepared["external_session_id"]
+    product_links = prepared["product_links"]
+
+    yield {
+        "event": "meta",
+        "data": {"session_id": ext_session_id, "product_links": product_links},
+    }
+
+    if prepared["is_greeting"]:
+        answer = "Hello! How can I help you today?"
+        yield {"event": "token", "data": {"text": answer}}
+        await _persist_turn(repo, cfg, prepared, user_query, answer)
+        yield {
+            "event": "done",
+            "data": {"session_id": ext_session_id, "answer": answer, "product_links": []},
+        }
+        return
+
+    hits = prepared["hits"]
+    if not hits:
+        answer = "I couldn't find relevant information in the indexed website content to answer that."
+        yield {"event": "token", "data": {"text": answer}}
+        await _persist_turn(repo, cfg, prepared, user_query, answer)
+        yield {
+            "event": "done",
+            "data": {"session_id": ext_session_id, "answer": answer, "product_links": []},
+        }
+        return
+
+    context_block = _format_context_block(hits)
+    system_prompt = SYSTEM_PROMPT.format(context=context_block)
+    history_dicts = [{"role": t.role, "content": t.content} for t in prepared["history"]]
+
+    chunks: list[str] = []
+    async for delta in client.stream_generate(
+        system_prompt=system_prompt,
+        user_message=user_query,
+        temperature=0.2,
+        history=history_dicts,
+    ):
+        chunks.append(delta)
+        yield {"event": "token", "data": {"text": delta}}
+
+    full_answer = "".join(chunks).strip()
+    if not full_answer:
+        full_answer = "I couldn't generate a response for that question."
+
+    await _persist_turn(repo, cfg, prepared, user_query, full_answer)
+    yield {
+        "event": "done",
+        "data": {
+            "session_id": ext_session_id,
+            "answer": full_answer,
+            "product_links": product_links,
+        },
+    }
+
+
+async def get_chatbot_response(
+    user_query: str,
+    client_id: str,
+    settings: Settings | None = None,
+    llm_client: (EmbeddingProvider & ChatProvider) | None = None,
+    repo: RAGRepository | None = None,
+) -> tuple[str, list[str]]:
+    """Backward-compatible helper returning (answer, verified_product_links)."""
+    answer, product_links, _ = await chat_with_session(
+        user_query=user_query,
+        client_id=client_id,
+        session_id=None,
+        settings=settings,
+        llm_client=llm_client,
+        repo=repo,
+    )
     return answer, product_links
