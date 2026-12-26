@@ -1,14 +1,15 @@
 """
-Authentication & origin validation middleware for Admin, Tenant, and Public Widget routes.
+Authentication & origin validation middleware for Admin (Key/JWT), Tenant, and Public Widget routes.
 """
 
 from __future__ import annotations
 
 import hmac
 from fastapi import Depends, HTTPException, Request, status
-from fastapi.security import APIKeyHeader
+from fastapi.security import APIKeyHeader, HTTPAuthorizationCredentials, HTTPBearer
 
 from core.config import get_settings
+from core.jwt_auth import AdminJWTError, decode_admin_access_token
 from core.security import extract_request_origin, hash_api_key, is_origin_allowed
 from core.validation import validate_client_id
 from repositories.rag_repository import (
@@ -19,6 +20,7 @@ from repositories.rag_repository import (
 )
 
 API_KEY_HEADER = APIKeyHeader(name="X-API-Key", auto_error=False)
+BEARER_AUTH = HTTPBearer(auto_error=False)
 
 
 class APIKeyValidator:
@@ -54,9 +56,34 @@ class APIKeyValidator:
 
 async def require_admin_key(
     api_key: str | None = Depends(API_KEY_HEADER),
+    bearer: HTTPAuthorizationCredentials | None = Depends(BEARER_AUTH),
 ) -> str:
-    """FastAPI dependency protecting /api/v1/admin/* endpoints with the master API_KEY."""
-    return await APIKeyValidator.verify_api_key(api_key)
+    """
+    FastAPI dependency protecting /api/v1/admin/* endpoints.
+
+    Accepts either:
+    - X-API-Key matching Settings.api_key
+    - Authorization: Bearer <ADMIN_JWT> issued by POST /api/v1/auth/login
+    """
+    settings = get_settings()
+    if api_key:
+        await APIKeyValidator.verify_api_key(api_key)
+        return settings.admin_username
+
+    if bearer and bearer.scheme.lower() == "bearer" and bearer.credentials:
+        try:
+            payload = decode_admin_access_token(bearer.credentials, settings)
+            return str(payload["sub"])
+        except AdminJWTError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail=str(exc),
+            ) from exc
+
+    raise HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Missing admin credentials (X-API-Key or Bearer token).",
+    )
 
 
 async def require_tenant_key(

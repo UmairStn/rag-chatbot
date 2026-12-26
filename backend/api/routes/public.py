@@ -5,13 +5,16 @@ from __future__ import annotations
 import json
 import logging
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from fastapi.responses import StreamingResponse
 
 from api.middleware.auth import verify_widget_origin
 from api.models.schemas import (
     ChatRequest,
     ChatResponse,
+    CitationItem,
+    FeedbackRequest,
+    FeedbackResponse,
     PublicWidgetConfigResponse,
     SessionDeleteResponse,
 )
@@ -23,7 +26,7 @@ from core.rate_limit import (
     limiter,
 )
 from repositories.rag_repository import RAGRepository, get_rag_repository
-from services.chatbot import chat_with_session, stream_chat_with_session
+from services.chatbot import chat_with_agent_session, stream_chat_with_session
 from services.llm_client import GeminiAPIError
 
 logger = logging.getLogger(__name__)
@@ -48,16 +51,18 @@ def _format_sse_event(event_name: str, payload: dict) -> str:
 )
 async def get_public_widget_config(
     request: Request,
+    response: Response,
     client_id: str,
     repo: RAGRepository = Depends(get_rag_repository),
 ):
     tenant, _ = await verify_widget_origin(request, client_id, repo)
     cfg = tenant.widget_config or {}
+    response.headers["Cache-Control"] = "no-store"
     return PublicWidgetConfigResponse(
         client_id=tenant.slug,
         title=str(cfg.get("title") or f"{tenant.name} Assistant"),
         greeting=str(cfg.get("greeting") or "Hello! How can I help you today?"),
-        primary_color=str(cfg.get("primary_color") or "#667eea"),
+        primary_color=str(cfg.get("primary_color") or "#1e3a8a"),
         placeholder=str(cfg.get("placeholder") or "Type your message..."),
     )
 
@@ -66,7 +71,7 @@ async def get_public_widget_config(
     "/chat",
     response_model=ChatResponse,
     summary="Public domain-locked widget chat",
-    description="Serves grounded RAG chat with session memory and optional SSE streaming.",
+    description="Serves grounded agentic RAG chat with citations, session memory, and optional SSE streaming.",
 )
 @limiter.limit(
     lambda: get_settings().rate_limit_public_chat_ip,
@@ -128,7 +133,7 @@ async def public_widget_chat(
         )
 
     try:
-        answer, product_links, resolved_session_id = await chat_with_session(
+        res = await chat_with_agent_session(
             body.query,
             tenant.slug,
             session_id=body.session_id,
@@ -136,10 +141,12 @@ async def public_widget_chat(
         )
         return ChatResponse(
             status="success",
-            answer=answer,
-            product_links=product_links if product_links else None,
+            answer=res.answer,
+            product_links=res.product_links if res.product_links else None,
+            citations=[CitationItem(**c) for c in res.citations] if res.citations else None,
             client_id=tenant.slug,
-            session_id=resolved_session_id,
+            session_id=res.session_id,
+            message_id=res.message_id,
         )
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
@@ -155,6 +162,40 @@ async def public_widget_chat(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Sorry, I'm temporarily unavailable. Please try again in a moment.",
         ) from exc
+
+
+@router.post(
+    "/feedback",
+    response_model=FeedbackResponse,
+    summary="Submit thumbs-up/down rating for an assistant message",
+)
+@limiter.limit(
+    lambda: get_settings().rate_limit_feedback,
+    key_func=get_ip_rate_key,
+    exempt_when=_is_rate_limit_disabled,
+)
+async def submit_public_feedback(
+    request: Request,
+    body: FeedbackRequest,
+    repo: RAGRepository = Depends(get_rag_repository),
+):
+    tenant, _ = await verify_widget_origin(request, body.client_id, repo)
+    updated = await repo.record_message_feedback(
+        tenant_id=tenant.id,
+        external_session_id=body.session_id,
+        message_id=body.message_id,
+        rating=body.rating,
+    )
+    if not updated:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Assistant message not found for this tenant session.",
+        )
+    return FeedbackResponse(
+        status="success",
+        message_id=body.message_id,
+        rating=body.rating,
+    )
 
 
 @router.delete(

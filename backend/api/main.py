@@ -17,7 +17,7 @@ REPO_ROOT = BACKEND_DIR.parent
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
-from api.routes import admin, chat, ingest, public
+from api.routes import admin, auth, chat, ingest, public
 from core.config import get_settings
 from core.rate_limit import limiter, rate_limit_exceeded_handler
 from core.security import extract_request_origin, is_origin_allowed
@@ -157,6 +157,7 @@ async def public_widget_cors_middleware(request: Request, call_next):
     return response
 
 
+app.include_router(auth.router)
 app.include_router(admin.router)
 app.include_router(public.router)
 app.include_router(ingest.router)
@@ -223,12 +224,14 @@ async def root():
             "docs": "/docs",
             "redoc": "/redoc",
             "health": "/health",
+            "auth_login": "/api/v1/auth/login",
             "admin_tenants": "/api/v1/admin/tenants",
             "ingest": "/api/v1/ingest",
             "ingest_status": "/api/v1/ingest/{job_id}",
             "chat": "/api/v1/chat",
             "public_widget_config": "/api/v1/public/widget-config/{client_id}",
             "public_chat": "/api/v1/public/chat",
+            "public_feedback": "/api/v1/public/feedback",
             "public_clear_session": "/api/v1/public/sessions/{session_id}",
         },
     }

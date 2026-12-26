@@ -20,9 +20,10 @@ pgvector>=0.3.6
 alembic>=1.14.0
 greenlet>=3.1.0
 
-# Rate Limiting & Encryption
+# Rate Limiting, Auth & Encryption
 slowapi>=0.1.9
 cryptography>=43.0.0
+PyJWT>=2.9.0
 
 # Environment & Server Utils
 python-dotenv>=1.0.0

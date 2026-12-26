@@ -15,10 +15,11 @@ from abc import ABC, abstractmethod
 import asyncio
 from collections import deque
 from collections.abc import AsyncIterator
+from dataclasses import dataclass, field
 import json
 import logging
 import time
-from typing import Callable
+from typing import Any, Callable
 
 import httpx
 
@@ -61,6 +62,23 @@ class EmbeddingProvider(ABC):
         """Embed a single user search query."""
 
 
+@dataclass(frozen=True)
+class ToolCall:
+    """Structured tool invocation returned by Gemini function calling."""
+
+    name: str
+    args: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class ToolTurnResult:
+    """Result of one tool-enabled chat model turn."""
+
+    text: str | None
+    tool_calls: list[ToolCall] = field(default_factory=list)
+    raw_parts: list[dict[str, Any]] = field(default_factory=list)
+
+
 class ChatProvider(ABC):
     """Interface for chat completion providers."""
 
@@ -68,6 +86,11 @@ class ChatProvider(ABC):
     @abstractmethod
     def chat_model(self) -> str:
         """Configured chat model identifier."""
+
+    @property
+    def supports_tools(self) -> bool:
+        """Whether this provider implements structured function calling."""
+        return False
 
     @abstractmethod
     def generate(
@@ -79,6 +102,16 @@ class ChatProvider(ABC):
         max_output_tokens: int | None = None,
     ) -> str:
         """Generate a chat response from system instructions, optional history, and user input."""
+
+    def generate_with_tools(
+        self,
+        system_prompt: str,
+        contents: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        temperature: float = 0.2,
+    ) -> ToolTurnResult:
+        """Optional tool-calling turn; providers with supports_tools=True override this."""
+        raise NotImplementedError("Tool calling is not supported by this ChatProvider.")
 
     async def stream_generate(
         self,
@@ -152,6 +185,10 @@ class GeminiRestClient(EmbeddingProvider, ChatProvider):
     @property
     def chat_model(self) -> str:
         return self._chat_model
+
+    @property
+    def supports_tools(self) -> bool:
+        return True
 
     @property
     def embedding_model(self) -> str:
@@ -385,6 +422,46 @@ class GeminiRestClient(EmbeddingProvider, ChatProvider):
             finish_reason = candidates[0].get("finishReason", "UNKNOWN")
             raise GeminiAPIError(f"Gemini returned empty text (finishReason={finish_reason})")
         return answer
+
+    def generate_with_tools(
+        self,
+        system_prompt: str,
+        contents: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        temperature: float = 0.2,
+    ) -> ToolTurnResult:
+        url = f"{GEMINI_API_BASE}/{self._chat_model}:generateContent"
+        payload = {
+            "systemInstruction": {"parts": [{"text": system_prompt}]},
+            "contents": contents,
+            "tools": [{"functionDeclarations": tools}],
+            "toolConfig": {"functionCallingConfig": {"mode": "AUTO"}},
+            "generationConfig": {"temperature": temperature},
+        }
+        data = self._post_with_retry(url, payload)
+        candidates = data.get("candidates") or []
+        if not candidates:
+            feedback = data.get("promptFeedback", {})
+            raise GeminiAPIError(f"Gemini returned no candidates (feedback: {feedback})")
+
+        parts = candidates[0].get("content", {}).get("parts") or []
+        tool_calls: list[ToolCall] = []
+        text_chunks: list[str] = []
+        for part in parts:
+            if not isinstance(part, dict):
+                continue
+            if "functionCall" in part and isinstance(part["functionCall"], dict):
+                fc = part["functionCall"]
+                name = str(fc.get("name") or "").strip()
+                raw_args = fc.get("args")
+                args = dict(raw_args) if isinstance(raw_args, dict) else {}
+                if name:
+                    tool_calls.append(ToolCall(name=name, args=args))
+            elif part.get("text"):
+                text_chunks.append(str(part["text"]))
+
+        text = "\n".join(text_chunks).strip() or None
+        return ToolTurnResult(text=text, tool_calls=tool_calls, raw_parts=list(parts))
 
     async def stream_generate(
         self,

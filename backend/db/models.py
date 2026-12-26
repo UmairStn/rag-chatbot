@@ -38,6 +38,7 @@ class Tenant(Base):
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     allowed_domains: Mapped[list[str]] = mapped_column(JSONB, nullable=False, default=list)
     widget_config: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    business_info: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
@@ -59,6 +60,9 @@ class Tenant(Base):
         back_populates="tenant", cascade="all, delete-orphan"
     )
     chat_sessions: Mapped[list["ChatSession"]] = relationship(
+        back_populates="tenant", cascade="all, delete-orphan"
+    )
+    leads: Mapped[list["Lead"]] = relationship(
         back_populates="tenant", cascade="all, delete-orphan"
     )
 
@@ -286,3 +290,34 @@ class ChatMessage(Base):
     )
 
     session: Mapped["ChatSession"] = relationship(back_populates="messages")
+
+
+class Lead(Base):
+    """Visitor contact & inquiry captured when website info lacks an answer."""
+
+    __tablename__ = "leads"
+    __table_args__ = (
+        Index("ix_leads_tenant_created", "tenant_id", "created_at"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    tenant_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("tenants.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    session_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("chat_sessions.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    name: Mapped[str] = mapped_column(String(255), nullable=False, default="")
+    email: Mapped[str] = mapped_column(String(255), nullable=False, default="")
+    phone: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    inquiry: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    source_query: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="new")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    tenant: Mapped["Tenant"] = relationship(back_populates="leads")

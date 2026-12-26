@@ -1,12 +1,13 @@
 """
-Hybrid RAG chatbot service with encrypted expiring multi-turn memory and SSE streaming.
+Hybrid & Bounded Agentic RAG chatbot service.
 
 Pipeline:
-1. Validate client_id & load/create expiring chat session (when session_id provided or generated)
+1. Validate client_id & load/create expiring encrypted chat session
 2. Fast-path simple greetings without wasting embedding/LLM quota
-3. Conditionally rewrite ambiguous follow-up queries using recent encrypted history
-4. Run Hybrid Search in PostgreSQL (pgvector cosine + tsvector FTS) + local BM25 RRF
-5. Generate or stream a grounded Gemini response and persist the encrypted turn
+3. When tool-calling is enabled (max_steps <= 3), let Gemini choose among
+   search_knowledge_base, search_products, get_business_info, and capture_lead
+4. Otherwise run conditional query rewrite + PostgreSQL hybrid search + BM25 RRF
+5. Return or stream a grounded response with verified citations, product_links, and message_id
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ from __future__ import annotations
 import asyncio
 from collections import Counter
 from collections.abc import AsyncIterator
+from dataclasses import dataclass, field
 import logging
 import math
 import re
@@ -28,6 +30,11 @@ from repositories.rag_repository import (
     IndexEmbeddingMeta,
     PostgresRAGRepository,
     RAGRepository,
+)
+from services.agent_tools import (
+    TOOL_DECLARATIONS,
+    AgentExecutionContext,
+    execute_tool_call,
 )
 from services.llm_client import ChatProvider, EmbeddingProvider, get_llm_client
 
@@ -100,6 +107,29 @@ SYSTEM_PROMPT = (
     "- Keep responses clear, concise, and well-formatted.\n\n"
     "Retrieved Context:\n{context}"
 )
+
+AGENT_SYSTEM_PROMPT = (
+    "You are a helpful, accurate website assistant with structured tools.\n"
+    "Rules:\n"
+    "- Use `search_products` for product catalog, pricing, SKU, or stock questions.\n"
+    "- Use `search_knowledge_base` for policies, FAQs, guides, and general website info.\n"
+    "- Use `get_business_info` for store hours, contact info, address, or business summary.\n"
+    "- Use `capture_lead` when the website lacks the answer and the user asks to be contacted "
+    "(or provides their email/phone for follow-up). If they want follow-up without giving contact info, ask for an email or phone number.\n"
+    "- Answer using ONLY facts returned by tools. Never invent prices, specifications, or URLs.\n"
+    "- Keep responses clear, concise, and well-formatted."
+)
+
+
+@dataclass
+class ChatTurnOutput:
+    """Structured result returned by chat_with_agent_session."""
+
+    answer: str
+    product_links: list[str]
+    session_id: str
+    message_id: uuid.UUID | None = None
+    citations: list[dict[str, str]] = field(default_factory=list)
 
 
 def _is_simple_greeting(query: str) -> bool:
@@ -306,6 +336,29 @@ def _collect_verified_product_links(hits: list[dict[str, Any]], max_links: int =
     return links
 
 
+def _collect_citations_from_hits(hits: list[dict[str, Any]]) -> list[dict[str, str]]:
+    citations: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for hit in hits:
+        url = str(hit.get("source_url") or "").strip()
+        section = str(hit.get("section_title") or "").strip()
+        title = str(hit.get("page_title") or url).strip()
+        if not url:
+            continue
+        key = (url, section)
+        if key in seen:
+            continue
+        seen.add(key)
+        citations.append(
+            {
+                "title": title[:200],
+                "url": url,
+                "section_title": section[:200],
+            }
+        )
+    return citations
+
+
 async def _prepare_rag_turn(
     user_query: str,
     client_id: str,
@@ -313,8 +366,10 @@ async def _prepare_rag_turn(
     cfg: Settings,
     client: EmbeddingProvider & ChatProvider,
     repo: RAGRepository,
+    *,
+    skip_retrieval: bool = False,
 ) -> dict[str, Any]:
-    """Resolve session, load history, conditionally rewrite, and retrieve grounded hits."""
+    """Resolve session, load history, and optionally run static hybrid retrieval."""
     ext_session_id = (session_id or "").strip() or uuid.uuid4().hex
 
     if _is_simple_greeting(user_query):
@@ -332,6 +387,7 @@ async def _prepare_rag_turn(
             "hits": [],
             "history": [],
             "product_links": [],
+            "citations": [],
         }
 
     tenant = await repo.get_tenant(client_id)
@@ -360,6 +416,18 @@ async def _prepare_rag_turn(
         encryption_key=cfg.chat_encryption_key,
     )
 
+    if skip_retrieval:
+        return {
+            "is_greeting": False,
+            "tenant": tenant,
+            "db_session": db_session,
+            "external_session_id": ext_session_id,
+            "hits": [],
+            "history": history,
+            "product_links": [],
+            "citations": [],
+        }
+
     retrieval_query = user_query
     if _needs_contextual_rewrite(user_query, history):
         retrieval_query = await _rewrite_followup_query(client, history, user_query)
@@ -380,6 +448,7 @@ async def _prepare_rag_turn(
             "hits": [],
             "history": history,
             "product_links": [],
+            "citations": [],
         }
 
     all_ids = [c.id for c in candidates]
@@ -411,6 +480,7 @@ async def _prepare_rag_turn(
         top_k=5,
     )
     product_links = _collect_verified_product_links(hits, max_links=5)
+    citations = _collect_citations_from_hits(hits)
     return {
         "is_greeting": False,
         "tenant": tenant,
@@ -419,7 +489,110 @@ async def _prepare_rag_turn(
         "hits": hits,
         "history": history,
         "product_links": product_links,
+        "citations": citations,
     }
+
+
+def _build_agent_contents(
+    history: list[ChatHistoryTurn],
+    user_query: str,
+) -> list[dict[str, Any]]:
+    contents: list[dict[str, Any]] = []
+    for turn in history:
+        role = "model" if turn.role in ("assistant", "model") else "user"
+        text = (turn.content or "").strip()
+        if text:
+            contents.append({"role": role, "parts": [{"text": text}]})
+    contents.append({"role": "user", "parts": [{"text": user_query}]})
+    return contents
+
+
+async def _run_bounded_agent(
+    user_query: str,
+    client_id: str,
+    prepared: dict[str, Any],
+    cfg: Settings,
+    client: EmbeddingProvider & ChatProvider,
+    repo: RAGRepository,
+    *,
+    prefer_stream_synthesis: bool = False,
+) -> tuple[str | None, list[str], list[dict[str, str]], list[str]]:
+    """
+    Execute up to cfg.agent_max_steps (<= 3) bounded tool-calling turns.
+
+    Returns:
+        (final_answer_or_none, product_links, citations, collected_context_blocks)
+    """
+    tenant = prepared["tenant"]
+    db_session = prepared["db_session"]
+    history: list[ChatHistoryTurn] = prepared["history"]
+    max_steps = min(3, max(1, cfg.agent_max_steps))
+
+    ctx = AgentExecutionContext(
+        tenant_id=tenant.id,
+        client_id=client_id,
+        session_id=db_session.id if db_session is not None else None,
+        source_query=user_query,
+        repo=repo,
+        embedder=client,
+    )
+    contents = _build_agent_contents(history, user_query)
+
+    for step in range(max_steps):
+        turn = await asyncio.to_thread(
+            client.generate_with_tools,
+            AGENT_SYSTEM_PROMPT,
+            contents,
+            TOOL_DECLARATIONS,
+            0.2,
+        )
+        if not turn.tool_calls:
+            return (
+                turn.text or "",
+                ctx.collected_links,
+                ctx.collected_citations,
+                ctx.context_blocks,
+            )
+
+        contents.append(
+            {
+                "role": "model",
+                "parts": turn.raw_parts
+                or [{"functionCall": {"name": tc.name, "args": tc.args}} for tc in turn.tool_calls],
+            }
+        )
+
+        response_parts: list[dict[str, Any]] = []
+        for tc in turn.tool_calls:
+            tool_result = await execute_tool_call(tc, ctx)
+            response_parts.append(
+                {
+                    "functionResponse": {
+                        "name": tc.name,
+                        "response": tool_result,
+                    }
+                }
+            )
+        contents.append({"role": "user", "parts": response_parts})
+
+        # For SSE streaming, synthesize after tool results rather than consuming another non-streamed turn
+        if prefer_stream_synthesis and step == max_steps - 2:
+            return None, ctx.collected_links, ctx.collected_citations, ctx.context_blocks
+
+    # Max steps reached without final text: synthesize one grounded answer from collected context
+    if prefer_stream_synthesis:
+        return None, ctx.collected_links, ctx.collected_citations, ctx.context_blocks
+
+    context_text = "\n\n---\n\n".join(ctx.context_blocks) or "No additional website context was found."
+    history_dicts = [{"role": t.role, "content": t.content} for t in history]
+    synthesized = await asyncio.to_thread(
+        client.generate,
+        SYSTEM_PROMPT.format(context=context_text),
+        user_query,
+        0.2,
+        history_dicts,
+    )
+    return synthesized, ctx.collected_links, ctx.collected_citations, ctx.context_blocks
 
 
 async def _persist_turn(
@@ -428,39 +601,36 @@ async def _persist_turn(
     prepared: dict[str, Any],
     user_query: str,
     answer: str,
-) -> None:
+    *,
+    citations: list[dict[str, str]] | None = None,
+    product_links: list[str] | None = None,
+) -> uuid.UUID | None:
     tenant = prepared.get("tenant")
     db_session = prepared.get("db_session")
     if tenant is None or db_session is None:
-        return
-    sources = [
-        {
-            "source_url": h.get("source_url", ""),
-            "page_title": h.get("page_title", ""),
-            "section_title": h.get("section_title", ""),
-        }
-        for h in prepared.get("hits") or []
-    ]
-    await repo.append_chat_turn(
+        return None
+    sources = citations if citations is not None else (prepared.get("citations") or [])
+    links = product_links if product_links is not None else (prepared.get("product_links") or [])
+    return await repo.append_chat_turn(
         tenant_id=tenant.id,
         session_id=db_session.id,
         user_text=user_query,
         assistant_text=answer,
         sources=sources,
-        product_links=prepared.get("product_links") or [],
+        product_links=links,
         encryption_key=cfg.chat_encryption_key,
     )
 
 
-async def chat_with_session(
+async def chat_with_agent_session(
     user_query: str,
     client_id: str,
     session_id: str | None = None,
     settings: Settings | None = None,
     llm_client: (EmbeddingProvider & ChatProvider) | None = None,
     repo: RAGRepository | None = None,
-) -> tuple[str, list[str], str]:
-    """Answer a user query with expiring encrypted multi-turn memory."""
+) -> ChatTurnOutput:
+    """Answer a user query with bounded agentic RAG, citations, and encrypted session memory."""
     validate_client_id(client_id)
     if not user_query or not user_query.strip():
         raise ValueError("Query cannot be empty.")
@@ -471,7 +641,7 @@ async def chat_with_session(
     if repo is None:
         session_factory = get_session_factory(cfg)
         async with session_factory() as session:
-            return await chat_with_session(
+            return await chat_with_agent_session(
                 user_query=user_query,
                 client_id=client_id,
                 session_id=session_id,
@@ -480,6 +650,7 @@ async def chat_with_session(
                 repo=PostgresRAGRepository(session),
             )
 
+    use_agent = bool(cfg.agentic_rag_enabled and client.supports_tools)
     prepared = await _prepare_rag_turn(
         user_query=user_query,
         client_id=client_id,
@@ -487,19 +658,66 @@ async def chat_with_session(
         cfg=cfg,
         client=client,
         repo=repo,
+        skip_retrieval=use_agent,
     )
     ext_session_id = prepared["external_session_id"]
 
     if prepared["is_greeting"]:
         answer = "Hello! How can I help you today?"
-        await _persist_turn(repo, cfg, prepared, user_query, answer)
-        return answer, [], ext_session_id
+        msg_id = await _persist_turn(
+            repo, cfg, prepared, user_query, answer, citations=[], product_links=[]
+        )
+        return ChatTurnOutput(
+            answer=answer,
+            product_links=[],
+            session_id=ext_session_id,
+            message_id=msg_id,
+            citations=[],
+        )
+
+    if use_agent:
+        ans, links, citations, _ = await _run_bounded_agent(
+            user_query=user_query,
+            client_id=client_id,
+            prepared=prepared,
+            cfg=cfg,
+            client=client,
+            repo=repo,
+            prefer_stream_synthesis=False,
+        )
+        final_answer = (ans or "").strip() or (
+            "I couldn't find relevant information in the indexed website content to answer that."
+        )
+        msg_id = await _persist_turn(
+            repo,
+            cfg,
+            prepared,
+            user_query,
+            final_answer,
+            citations=citations,
+            product_links=links,
+        )
+        return ChatTurnOutput(
+            answer=final_answer,
+            product_links=links,
+            session_id=ext_session_id,
+            message_id=msg_id,
+            citations=citations,
+        )
 
     hits = prepared["hits"]
     if not hits:
         answer = "I couldn't find relevant information in the indexed website content to answer that."
-        await _persist_turn(repo, cfg, prepared, user_query, answer)
-        return answer, [], ext_session_id
+        msg_id = await _persist_turn(
+            repo, cfg, prepared, user_query, answer, citations=[], product_links=[]
+        )
+        return ChatTurnOutput(
+            answer=answer,
+            product_links=[],
+            session_id=ext_session_id,
+            message_id=msg_id,
+            citations=[],
+        )
 
     context_block = _format_context_block(hits)
     system_prompt = SYSTEM_PROMPT.format(context=context_block)
@@ -511,8 +729,44 @@ async def chat_with_session(
         0.2,
         history_dicts,
     )
-    await _persist_turn(repo, cfg, prepared, user_query, answer)
-    return answer, prepared["product_links"], ext_session_id
+    links = prepared["product_links"]
+    citations = prepared["citations"]
+    msg_id = await _persist_turn(
+        repo,
+        cfg,
+        prepared,
+        user_query,
+        answer,
+        citations=citations,
+        product_links=links,
+    )
+    return ChatTurnOutput(
+        answer=answer,
+        product_links=links,
+        session_id=ext_session_id,
+        message_id=msg_id,
+        citations=citations,
+    )
+
+
+async def chat_with_session(
+    user_query: str,
+    client_id: str,
+    session_id: str | None = None,
+    settings: Settings | None = None,
+    llm_client: (EmbeddingProvider & ChatProvider) | None = None,
+    repo: RAGRepository | None = None,
+) -> tuple[str, list[str], str]:
+    """Answer a user query returning (answer, product_links, session_id)."""
+    res = await chat_with_agent_session(
+        user_query=user_query,
+        client_id=client_id,
+        session_id=session_id,
+        settings=settings,
+        llm_client=llm_client,
+        repo=repo,
+    )
+    return res.answer, res.product_links, res.session_id
 
 
 async def stream_chat_with_session(
@@ -545,6 +799,7 @@ async def stream_chat_with_session(
                 yield event
             return
 
+    use_agent = bool(cfg.agentic_rag_enabled and client.supports_tools)
     prepared = await _prepare_rag_turn(
         user_query=user_query,
         client_id=client_id,
@@ -552,33 +807,139 @@ async def stream_chat_with_session(
         cfg=cfg,
         client=client,
         repo=repo,
+        skip_retrieval=use_agent,
     )
     ext_session_id = prepared["external_session_id"]
-    product_links = prepared["product_links"]
-
-    yield {
-        "event": "meta",
-        "data": {"session_id": ext_session_id, "product_links": product_links},
-    }
 
     if prepared["is_greeting"]:
         answer = "Hello! How can I help you today?"
+        yield {
+            "event": "meta",
+            "data": {"session_id": ext_session_id, "product_links": [], "citations": []},
+        }
         yield {"event": "token", "data": {"text": answer}}
-        await _persist_turn(repo, cfg, prepared, user_query, answer)
+        msg_id = await _persist_turn(
+            repo, cfg, prepared, user_query, answer, citations=[], product_links=[]
+        )
         yield {
             "event": "done",
-            "data": {"session_id": ext_session_id, "answer": answer, "product_links": []},
+            "data": {
+                "session_id": ext_session_id,
+                "message_id": str(msg_id) if msg_id else None,
+                "answer": answer,
+                "product_links": [],
+                "citations": [],
+            },
         }
         return
+
+    if use_agent:
+        direct_answer, links, citations, context_blocks = await _run_bounded_agent(
+            user_query=user_query,
+            client_id=client_id,
+            prepared=prepared,
+            cfg=cfg,
+            client=client,
+            repo=repo,
+            prefer_stream_synthesis=True,
+        )
+        yield {
+            "event": "meta",
+            "data": {
+                "session_id": ext_session_id,
+                "product_links": links,
+                "citations": citations,
+            },
+        }
+
+        if direct_answer is not None:
+            final_answer = direct_answer or (
+                "I couldn't find relevant information in the indexed website content to answer that."
+            )
+            yield {"event": "token", "data": {"text": final_answer}}
+            msg_id = await _persist_turn(
+                repo,
+                cfg,
+                prepared,
+                user_query,
+                final_answer,
+                citations=citations,
+                product_links=links,
+            )
+            yield {
+                "event": "done",
+                "data": {
+                    "session_id": ext_session_id,
+                    "message_id": str(msg_id) if msg_id else None,
+                    "answer": final_answer,
+                    "product_links": links,
+                    "citations": citations,
+                },
+            }
+            return
+
+        context_text = "\n\n---\n\n".join(context_blocks) or "No additional website context was found."
+        system_prompt = SYSTEM_PROMPT.format(context=context_text)
+        history_dicts = [{"role": t.role, "content": t.content} for t in prepared["history"]]
+        chunks: list[str] = []
+        async for delta in client.stream_generate(
+            system_prompt=system_prompt,
+            user_message=user_query,
+            temperature=0.2,
+            history=history_dicts,
+        ):
+            chunks.append(delta)
+            yield {"event": "token", "data": {"text": delta}}
+
+        full_answer = "".join(chunks).strip() or "I couldn't generate a response for that question."
+        msg_id = await _persist_turn(
+            repo,
+            cfg,
+            prepared,
+            user_query,
+            full_answer,
+            citations=citations,
+            product_links=links,
+        )
+        yield {
+            "event": "done",
+            "data": {
+                "session_id": ext_session_id,
+                "message_id": str(msg_id) if msg_id else None,
+                "answer": full_answer,
+                "product_links": links,
+                "citations": citations,
+            },
+        }
+        return
+
+    product_links = prepared["product_links"]
+    citations = prepared["citations"]
+    yield {
+        "event": "meta",
+        "data": {
+            "session_id": ext_session_id,
+            "product_links": product_links,
+            "citations": citations,
+        },
+    }
 
     hits = prepared["hits"]
     if not hits:
         answer = "I couldn't find relevant information in the indexed website content to answer that."
         yield {"event": "token", "data": {"text": answer}}
-        await _persist_turn(repo, cfg, prepared, user_query, answer)
+        msg_id = await _persist_turn(
+            repo, cfg, prepared, user_query, answer, citations=[], product_links=[]
+        )
         yield {
             "event": "done",
-            "data": {"session_id": ext_session_id, "answer": answer, "product_links": []},
+            "data": {
+                "session_id": ext_session_id,
+                "message_id": str(msg_id) if msg_id else None,
+                "answer": answer,
+                "product_links": [],
+                "citations": [],
+            },
         }
         return
 
@@ -586,7 +947,7 @@ async def stream_chat_with_session(
     system_prompt = SYSTEM_PROMPT.format(context=context_block)
     history_dicts = [{"role": t.role, "content": t.content} for t in prepared["history"]]
 
-    chunks: list[str] = []
+    chunks = []
     async for delta in client.stream_generate(
         system_prompt=system_prompt,
         user_message=user_query,
@@ -600,13 +961,23 @@ async def stream_chat_with_session(
     if not full_answer:
         full_answer = "I couldn't generate a response for that question."
 
-    await _persist_turn(repo, cfg, prepared, user_query, full_answer)
+    msg_id = await _persist_turn(
+        repo,
+        cfg,
+        prepared,
+        user_query,
+        full_answer,
+        citations=citations,
+        product_links=product_links,
+    )
     yield {
         "event": "done",
         "data": {
             "session_id": ext_session_id,
+            "message_id": str(msg_id) if msg_id else None,
             "answer": full_answer,
             "product_links": product_links,
+            "citations": citations,
         },
     }
 
@@ -619,7 +990,7 @@ async def get_chatbot_response(
     repo: RAGRepository | None = None,
 ) -> tuple[str, list[str]]:
     """Backward-compatible helper returning (answer, verified_product_links)."""
-    answer, product_links, _ = await chat_with_session(
+    res = await chat_with_agent_session(
         user_query=user_query,
         client_id=client_id,
         session_id=None,
@@ -627,4 +998,4 @@ async def get_chatbot_response(
         llm_client=llm_client,
         repo=repo,
     )
-    return answer, product_links
+    return res.answer, res.product_links

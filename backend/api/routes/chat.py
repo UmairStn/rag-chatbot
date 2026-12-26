@@ -1,4 +1,4 @@
-"""Authenticated tenant chat endpoints - multi-turn memory and optional SSE streaming."""
+"""Authenticated tenant chat endpoints - bounded agentic RAG, memory, and SSE streaming."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import StreamingResponse
 
 from api.middleware.auth import enforce_tenant_ownership, require_tenant_key
-from api.models.schemas import ChatRequest, ChatResponse
+from api.models.schemas import ChatRequest, ChatResponse, CitationItem
 from core.config import get_settings
 from core.rate_limit import (
     _is_rate_limit_disabled,
@@ -17,7 +17,7 @@ from core.rate_limit import (
     limiter,
 )
 from repositories.rag_repository import AuthenticatedTenant, RAGRepository, get_rag_repository
-from services.chatbot import chat_with_session, stream_chat_with_session
+from services.chatbot import chat_with_agent_session, stream_chat_with_session
 from services.llm_client import GeminiAPIError
 
 logger = logging.getLogger(__name__)
@@ -75,7 +75,7 @@ async def _handle_chat(
         )
 
     try:
-        answer, product_links, resolved_session_id = await chat_with_session(
+        res = await chat_with_agent_session(
             body.query,
             tenant_slug,
             session_id=body.session_id,
@@ -84,10 +84,12 @@ async def _handle_chat(
 
         return ChatResponse(
             status="success",
-            answer=answer,
-            product_links=product_links if product_links else None,
+            answer=res.answer,
+            product_links=res.product_links if res.product_links else None,
+            citations=[CitationItem(**c) for c in res.citations] if res.citations else None,
             client_id=tenant_slug,
-            session_id=resolved_session_id,
+            session_id=res.session_id,
+            message_id=res.message_id,
         )
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
@@ -109,7 +111,7 @@ async def _handle_chat(
     "",
     response_model=ChatResponse,
     summary="Chat with RAG bot",
-    description="Supports multi-turn session_id memory and optional SSE streaming (stream=true).",
+    description="Supports bounded agentic tools, citations, multi-turn session_id, and SSE streaming.",
 )
 @limiter.limit(
     lambda: get_settings().rate_limit_chat,

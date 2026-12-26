@@ -22,6 +22,7 @@ def test_orm_metadata_contains_all_required_tables():
         "products",
         "chat_sessions",
         "chat_messages",
+        "leads",
     }
     assert expected_tables.issubset(set(Base.metadata.tables.keys()))
 
@@ -80,10 +81,12 @@ def test_alembic_migrations_load_cleanly():
     cfg.set_main_option("script_location", str(backend_dir / "migrations"))
     script = ScriptDirectory.from_config(cfg)
     heads = script.get_heads()
-    assert heads == ["002_part4_session_ttl_and_job_progress"]
+    assert heads == ["003_leads_and_business_info"]
+    for rev in script.walk_revisions():
+        assert len(rev.revision) <= 32, f"Alembic revision ID exceeds VARCHAR(32): {rev.revision}"
 
 
-def test_part4_session_ttl_and_ingest_progress_columns():
+def test_part4_and_part6_columns_and_leads_table():
     sessions_table = Base.metadata.tables["chat_sessions"]
     assert "expires_at" in sessions_table.c
     assert "ix_chat_sessions_expires_at" in {idx.name for idx in sessions_table.indexes}
@@ -91,3 +94,11 @@ def test_part4_session_ttl_and_ingest_progress_columns():
     jobs_table = Base.metadata.tables["ingest_jobs"]
     assert "total_urls" in jobs_table.c
     assert "pages_skipped" in jobs_table.c
+
+    tenants_table = Base.metadata.tables["tenants"]
+    assert "business_info" in tenants_table.c
+
+    leads_table = Base.metadata.tables["leads"]
+    assert {"tenant_id", "session_id", "email", "phone", "inquiry", "status"}.issubset(
+        set(leads_table.c.keys())
+    )

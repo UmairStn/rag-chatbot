@@ -191,3 +191,45 @@ async def test_stream_generate_parses_gemini_sse_deltas():
     finally:
         await client.aclose()
         client.close()
+
+
+def test_generate_with_tools_parses_function_call_and_text():
+    captured: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        captured.append(body)
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {
+                                    "functionCall": {
+                                        "name": "search_products",
+                                        "args": {"query": "charger", "max_price": 50},
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                ]
+            },
+        )
+
+    client = GeminiRestClient(
+        api_key="test-key",
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    turn = client.generate_with_tools(
+        system_prompt="Use tools",
+        contents=[{"role": "user", "parts": [{"text": "Charger under $50"}]}],
+        tools=[{"name": "search_products", "parameters": {"type": "OBJECT", "properties": {}}}],
+    )
+    assert turn.text is None
+    assert len(turn.tool_calls) == 1
+    assert turn.tool_calls[0].name == "search_products"
+    assert turn.tool_calls[0].args["max_price"] == 50
+    assert captured[0]["tools"][0]["functionDeclarations"][0]["name"] == "search_products"

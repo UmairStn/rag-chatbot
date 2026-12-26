@@ -33,9 +33,15 @@ class Settings(BaseSettings):
     api_reload: bool = Field(default=True, alias="API_RELOAD")
     api_key: str = Field(default="", alias="API_KEY")
     allowed_origins: str = Field(
-        default="http://localhost:3000,http://localhost:8000,http://localhost:8080",
+        default="http://localhost:3000,http://localhost:5173,http://127.0.0.1:5173,http://localhost:8000,http://localhost:8080",
         alias="ALLOWED_ORIGINS",
     )
+
+    # Part 7: Owner-Only Admin Dashboard JWT Auth
+    admin_username: str = Field(default="admin", alias="ADMIN_USERNAME")
+    admin_password: str = Field(default="", alias="ADMIN_PASSWORD")
+    jwt_secret_key: str = Field(default="", alias="JWT_SECRET_KEY")
+    jwt_expire_minutes: int = Field(default=1440, ge=5, alias="JWT_EXPIRE_MINUTES")
 
     # Rate Limiting & SSRF Security
     rate_limit_enabled: bool = Field(default=True, alias="RATE_LIMIT_ENABLED")
@@ -58,6 +64,11 @@ class Settings(BaseSettings):
     chat_history_window: int = Field(default=6, alias="CHAT_HISTORY_WINDOW")
     chat_encryption_key: str = Field(default="", alias="CHAT_ENCRYPTION_KEY")
     enable_playwright_fallback: bool = Field(default=False, alias="ENABLE_PLAYWRIGHT_FALLBACK")
+
+    # Part 6: Bounded Agentic RAG & Feedback
+    agentic_rag_enabled: bool = Field(default=True, alias="AGENTIC_RAG_ENABLED")
+    agent_max_steps: int = Field(default=3, ge=1, le=3, alias="AGENT_MAX_STEPS")
+    rate_limit_feedback: str = Field(default="30/minute", alias="RATE_LIMIT_FEEDBACK")
 
     # PostgreSQL + pgvector Database
     database_url: str = Field(

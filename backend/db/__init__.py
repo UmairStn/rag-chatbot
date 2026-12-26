@@ -8,6 +8,7 @@ from db.models import (
     Document,
     DocumentChunk,
     IngestJob,
+    Lead,
     Product,
     Tenant,
 )
@@ -21,6 +22,7 @@ __all__ = [
     "Document",
     "DocumentChunk",
     "IngestJob",
+    "Lead",
     "Product",
     "Tenant",
     "dispose_db_engine",

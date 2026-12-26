@@ -18,10 +18,17 @@ from repositories.rag_repository import (
     ChunkRecordInput,
     IndexEmbeddingMeta,
     IngestJobRecord,
+    LeadRecord,
+    ProductRecord,
+    RAGRepository,
     SearchCandidate,
+    TenantAnalytics,
     TenantDetail,
     TenantRecord,
     TenantSummary,
+    UnansweredQuestion,
+    _is_unanswered_or_downvoted,
+    _parse_numeric_price,
 )
 from services.scraper import ScrapedPage
 
@@ -48,6 +55,7 @@ class InMemoryRAGRepository:
         self.ingest_jobs: list[dict] = []
         self.chat_sessions: dict[tuple[uuid.UUID, str], dict[str, Any]] = {}
         self.chat_messages: list[dict[str, Any]] = []
+        self.leads: list[dict[str, Any]] = []
         self.healthy: tuple[bool, bool] = (True, True)
 
     async def get_or_create_tenant(self, client_id: str) -> TenantRecord:
@@ -86,6 +94,7 @@ class InMemoryRAGRepository:
         allowed_domains: list[str] | None = None,
         widget_config: dict[str, Any] | None = None,
         is_active: bool = True,
+        business_info: dict[str, Any] | None = None,
     ) -> TenantDetail:
         slug = validate_client_id(client_id)
         now = datetime.now(timezone.utc)
@@ -99,6 +108,7 @@ class InMemoryRAGRepository:
                 allowed_domains=list(allowed_domains or []),
                 widget_config=dict(widget_config or {}),
                 is_active=is_active,
+                business_info=dict(business_info or {}),
                 created_at=now,
                 updated_at=now,
             )
@@ -118,6 +128,11 @@ class InMemoryRAGRepository:
                     else dict(existing.widget_config)
                 ),
                 is_active=is_active,
+                business_info=(
+                    dict(business_info)
+                    if business_info is not None
+                    else dict(existing.business_info)
+                ),
                 created_at=existing.created_at,
                 updated_at=now,
             )
@@ -133,6 +148,7 @@ class InMemoryRAGRepository:
         allowed_domains: list[str] | None = None,
         widget_config: dict[str, Any] | None = None,
         is_active: bool | None = None,
+        business_info: dict[str, Any] | None = None,
     ) -> TenantDetail | None:
         slug = validate_client_id(client_id)
         existing = self.tenant_details.get(slug)
@@ -148,6 +164,9 @@ class InMemoryRAGRepository:
                 widget_config if widget_config is not None else existing.widget_config
             ),
             is_active=is_active if is_active is not None else existing.is_active,
+            business_info=(
+                business_info if business_info is not None else existing.business_info
+            ),
         )
 
     async def create_api_key(
@@ -292,6 +311,7 @@ class InMemoryRAGRepository:
                 if str(item.get("type", "")).lower() == "product" and item.get("name"):
                     self.products.append(
                         {
+                            "id": uuid.uuid4(),
                             "tenant_id": tenant_id,
                             "document_id": doc_id,
                             **item,
@@ -541,6 +561,17 @@ class InMemoryRAGRepository:
                 return self._job_dict_to_record(job)
         return None
 
+    async def list_ingest_jobs(
+        self, tenant_id: uuid.UUID, limit: int = 20
+    ) -> list[IngestJobRecord]:
+        items = [
+            self._job_dict_to_record(job)
+            for job in self.ingest_jobs
+            if isinstance(job.get("id"), uuid.UUID) and job["tenant_id"] == tenant_id
+        ]
+        items.sort(key=lambda j: j.created_at, reverse=True)
+        return items[:limit]
+
     async def get_document_resume_state(
         self, tenant_id: uuid.UUID
     ) -> dict[str, tuple[str, datetime]]:
@@ -667,26 +698,199 @@ class InMemoryRAGRepository:
         sources: list[dict[str, Any]] | None = None,
         product_links: list[str] | None = None,
         encryption_key: str = "",
-    ) -> None:
+    ) -> uuid.UUID:
+        assistant_id = uuid.uuid4()
         self.chat_messages.append(
             {
+                "id": uuid.uuid4(),
                 "tenant_id": tenant_id,
                 "session_id": session_id,
                 "role": "user",
                 "content": encrypt_message_content(user_text, encryption_key),
                 "sources": [],
                 "product_links": [],
+                "feedback_score": None,
             }
         )
         self.chat_messages.append(
             {
+                "id": assistant_id,
                 "tenant_id": tenant_id,
                 "session_id": session_id,
                 "role": "assistant",
                 "content": encrypt_message_content(assistant_text, encryption_key),
                 "sources": list(sources or []),
                 "product_links": list(product_links or []),
+                "feedback_score": None,
             }
+        )
+        return assistant_id
+
+    async def record_message_feedback(
+        self,
+        tenant_id: uuid.UUID,
+        external_session_id: str,
+        message_id: uuid.UUID,
+        rating: int,
+    ) -> bool:
+        if rating not in (1, -1):
+            raise ValueError("rating must be 1 or -1.")
+        sess = self.chat_sessions.get((tenant_id, external_session_id))
+        if sess is None:
+            return False
+        for msg in self.chat_messages:
+            if (
+                msg.get("id") == message_id
+                and msg["tenant_id"] == tenant_id
+                and msg["session_id"] == sess["id"]
+                and msg["role"] == "assistant"
+            ):
+                msg["feedback_score"] = rating
+                return True
+        return False
+
+    async def search_products(
+        self,
+        tenant_id: uuid.UUID,
+        query: str,
+        max_price: float | None = None,
+        in_stock_only: bool = False,
+        limit: int = 10,
+    ) -> list[ProductRecord]:
+        tokens = [t.lower() for t in re.findall(r"[a-zA-Z0-9_-]+", query or "") if len(t) >= 2]
+        results: list[ProductRecord] = []
+        for p in self.products:
+            if p["tenant_id"] != tenant_id:
+                continue
+            hay = f"{p.get('name', '')} {p.get('sku', '')} {p.get('description', '')}".lower()
+            if tokens and not any(tok in hay for tok in tokens):
+                continue
+            if in_stock_only:
+                avail = str(p.get("availability", "")).lower().replace(" ", "")
+                if avail and "outofstock" in avail:
+                    continue
+            if max_price is not None:
+                parsed = _parse_numeric_price(str(p.get("price", "")))
+                if parsed is not None and parsed > max_price:
+                    continue
+            results.append(
+                ProductRecord(
+                    id=p.get("id") or uuid.uuid4(),
+                    name=str(p.get("name", "")),
+                    sku=str(p.get("sku", "")),
+                    price=str(p.get("price", "")),
+                    currency=str(p.get("currency", "")),
+                    availability=str(p.get("availability", "")),
+                    url=str(p.get("url", "")),
+                    description=str(p.get("description", "")),
+                )
+            )
+            if len(results) >= limit:
+                break
+        return results
+
+    async def get_tenant_business_info(self, tenant_id: uuid.UUID) -> dict[str, Any]:
+        for detail in self.tenant_details.values():
+            if detail.id == tenant_id:
+                return dict(detail.business_info or {})
+        return {}
+
+    async def create_lead(
+        self,
+        tenant_id: uuid.UUID,
+        session_id: uuid.UUID | None,
+        *,
+        name: str = "",
+        email: str = "",
+        phone: str = "",
+        inquiry: str = "",
+        source_query: str = "",
+    ) -> LeadRecord:
+        now = datetime.now(timezone.utc)
+        row = {
+            "id": uuid.uuid4(),
+            "tenant_id": tenant_id,
+            "session_id": session_id,
+            "name": name,
+            "email": email,
+            "phone": phone,
+            "inquiry": inquiry,
+            "source_query": source_query,
+            "status": "new",
+            "created_at": now,
+        }
+        self.leads.append(row)
+        return LeadRecord(**row)
+
+    async def list_leads(
+        self,
+        tenant_id: uuid.UUID,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> list[LeadRecord]:
+        items = [LeadRecord(**r) for r in self.leads if r["tenant_id"] == tenant_id]
+        items.sort(key=lambda r: r.created_at, reverse=True)
+        return items[offset : offset + limit]
+
+    async def update_lead_status(
+        self,
+        tenant_id: uuid.UUID,
+        lead_id: uuid.UUID,
+        status: str,
+    ) -> LeadRecord | None:
+        if status not in ("new", "contacted"):
+            raise ValueError("status must be 'new' or 'contacted'.")
+        for row in self.leads:
+            if row["id"] == lead_id and row["tenant_id"] == tenant_id:
+                row["status"] = status
+                return LeadRecord(**row)
+        return None
+
+    async def get_tenant_analytics(
+        self,
+        tenant_id: uuid.UUID,
+        encryption_key: str = "",
+    ) -> TenantAnalytics:
+        t_docs = sum(1 for (tid, _) in self.documents.keys() if tid == tenant_id)
+        t_chunks = sum(1 for c in self.chunks if c["tenant_id"] == tenant_id)
+        t_products = sum(1 for p in self.products if p["tenant_id"] == tenant_id)
+        t_sessions = sum(1 for (tid, _) in self.chat_sessions.keys() if tid == tenant_id)
+        t_msgs = [m for m in self.chat_messages if m["tenant_id"] == tenant_id]
+        thumbs_up = sum(1 for m in t_msgs if m.get("feedback_score") == 1)
+        thumbs_down = sum(1 for m in t_msgs if m.get("feedback_score") == -1)
+        t_leads = sum(1 for l in self.leads if l["tenant_id"] == tenant_id)
+
+        last_user_by_sess: dict[uuid.UUID, str] = {}
+        unanswered: list[UnansweredQuestion] = []
+        for m in t_msgs:
+            plain = decrypt_message_content(str(m["content"]), encryption_key)
+            if m["role"] == "user":
+                last_user_by_sess[m["session_id"]] = plain
+            elif m["role"] == "assistant" and _is_unanswered_or_downvoted(
+                plain, m.get("feedback_score")
+            ):
+                q_text = last_user_by_sess.get(m["session_id"], "")
+                if q_text:
+                    unanswered.append(
+                        UnansweredQuestion(
+                            id=m["id"],
+                            question=q_text,
+                            answer=plain,
+                            feedback_score=m.get("feedback_score"),
+                            created_at=datetime.now(timezone.utc),
+                        )
+                    )
+        unanswered.reverse()
+        return TenantAnalytics(
+            total_documents=t_docs,
+            total_chunks=t_chunks,
+            total_products=t_products,
+            total_sessions=t_sessions,
+            total_messages=len(t_msgs),
+            thumbs_up=thumbs_up,
+            thumbs_down=thumbs_down,
+            total_leads=t_leads,
+            unanswered_questions=unanswered[:20],
         )
 
     async def delete_chat_session(
@@ -742,10 +946,13 @@ class InMemoryRAGRepository:
         for k in sess_keys:
             self.chat_sessions.pop(k, None)
         self.chat_messages = [m for m in self.chat_messages if m["tenant_id"] != tid]
+        before_leads = len(self.leads)
+        self.leads = [l for l in self.leads if l["tenant_id"] != tid]
         return {
             "documents_deleted": docs_deleted,
             "ingest_jobs_deleted": jobs_deleted,
             "chat_sessions_deleted": len(sess_keys),
+            "leads_deleted": before_leads - len(self.leads),
         }
 
     async def check_health(self) -> tuple[bool, bool]:

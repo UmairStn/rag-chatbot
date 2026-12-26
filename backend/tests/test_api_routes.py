@@ -11,6 +11,7 @@ from api.main import app
 from core.config import get_settings
 from core.rate_limit import reset_rate_limiter
 from repositories.rag_repository import get_rag_repository
+from services.chatbot import ChatTurnOutput
 from tests.fakes import InMemoryRAGRepository
 
 
@@ -85,14 +86,25 @@ def test_admin_tenant_key_async_ingest_and_lifecycle(monkeypatch):
         )
 
     async def fake_chat(query, client_id, session_id=None, repo=None):
-        return ("Here is your answer.", ["https://example.com/products/item-1"], session_id or "sess_1")
+        return ChatTurnOutput(
+            answer="Here is your answer.",
+            product_links=["https://example.com/products/item-1"],
+            session_id=session_id or "sess_1",
+            citations=[
+                {
+                    "title": "Item 1",
+                    "url": "https://example.com/products/item-1",
+                    "section_title": "Catalog",
+                }
+            ],
+        )
 
     monkeypatch.setattr("api.routes.ingest.run_ingest_job", fake_bg_runner)
     monkeypatch.setattr(
         "api.routes.ingest.validate_safe_urls",
         lambda urls: [urls] if isinstance(urls, str) else urls,
     )
-    monkeypatch.setattr("api.routes.chat.chat_with_session", fake_chat)
+    monkeypatch.setattr("api.routes.chat.chat_with_agent_session", fake_chat)
 
     with TestClient(app) as client:
         # Admin route rejects wrong master key
@@ -165,7 +177,7 @@ def test_admin_tenant_key_async_ingest_and_lifecycle(monkeypatch):
         assert job_status.json()["chunks_indexed"] == 5
         assert job_status.json()["progress_percent"] == 100.0
 
-        # Chat returns session_id
+        # Chat returns session_id and grounded citations
         chat_ok = client.post(
             "/api/v1/chat",
             headers={"X-API-Key": shop1_key},
@@ -174,6 +186,26 @@ def test_admin_tenant_key_async_ingest_and_lifecycle(monkeypatch):
         assert chat_ok.status_code == 200
         assert chat_ok.json()["answer"] == "Here is your answer."
         assert chat_ok.json()["session_id"] == "sess_1"
+        assert chat_ok.json()["citations"][0]["url"] == "https://example.com/products/item-1"
+
+        # Seed a lead and verify GET /api/v1/admin/tenants/{client_id}/leads
+        import asyncio
+        asyncio.run(
+            fake_repo.create_lead(
+                fake_repo.tenants_by_slug["shop_001"].id,
+                None,
+                name="Sam",
+                email="sam@example.com",
+                inquiry="Enterprise plan",
+            )
+        )
+        leads_resp = client.get(
+            "/api/v1/admin/tenants/shop_001/leads",
+            headers={"X-API-Key": "admin-master-secret"},
+        )
+        assert leads_resp.status_code == 200
+        assert len(leads_resp.json()) == 1
+        assert leads_resp.json()[0]["email"] == "sam@example.com"
 
         # Tenant isolation (403)
         assert (
@@ -245,7 +277,11 @@ def test_public_widget_origin_guard_streaming_session_clear_and_rate_limits(monk
     app.dependency_overrides[get_rag_repository] = lambda: fake_repo
 
     async def fake_chat(query, client_id, session_id=None, repo=None):
-        return ("Public widget answer.", [], session_id or "pub_sess_1")
+        return ChatTurnOutput(
+            answer="Public widget answer.",
+            product_links=[],
+            session_id=session_id or "pub_sess_1",
+        )
 
     async def fake_stream(query, client_id, session_id=None, repo=None):
         yield {"event": "meta", "data": {"session_id": "pub_sess_1", "product_links": []}}
@@ -253,7 +289,7 @@ def test_public_widget_origin_guard_streaming_session_clear_and_rate_limits(monk
         yield {"event": "token", "data": {"text": "there!"}}
         yield {"event": "done", "data": {"session_id": "pub_sess_1", "answer": "Hello there!", "product_links": []}}
 
-    monkeypatch.setattr("api.routes.public.chat_with_session", fake_chat)
+    monkeypatch.setattr("api.routes.public.chat_with_agent_session", fake_chat)
     monkeypatch.setattr("api.routes.public.stream_chat_with_session", fake_stream)
 
     client = TestClient(app)
@@ -336,3 +372,51 @@ def test_public_widget_origin_guard_streaming_session_clear_and_rate_limits(monk
         json={"query": "hello again", "client_id": "shop_001"},
     )
     assert limited.status_code == 429
+
+
+def test_public_feedback_endpoint_persists_rating_and_enforces_origin():
+    import asyncio
+
+    fake_repo = InMemoryRAGRepository()
+    app.dependency_overrides[get_rag_repository] = lambda: fake_repo
+
+    async def seed():
+        t = await fake_repo.upsert_tenant("shop_001", allowed_domains=["https://shop1.example.com"])
+        sess = await fake_repo.get_or_create_chat_session(t.id, "sess_fb_1")
+        msg_id = await fake_repo.append_chat_turn(
+            t.id, sess.id, "Question", "Answer"
+        )
+        return msg_id
+
+    msg_id = asyncio.run(seed())
+    client = TestClient(app)
+
+    # Disallowed origin -> 403
+    assert (
+        client.post(
+            "/api/v1/public/feedback",
+            headers={"Origin": "https://evil.com"},
+            json={
+                "client_id": "shop_001",
+                "session_id": "sess_fb_1",
+                "message_id": str(msg_id),
+                "rating": 1,
+            },
+        ).status_code
+        == 403
+    )
+
+    # Valid origin -> 200 and updates feedback_score
+    ok = client.post(
+        "/api/v1/public/feedback",
+        headers={"Origin": "https://shop1.example.com"},
+        json={
+            "client_id": "shop_001",
+            "session_id": "sess_fb_1",
+            "message_id": str(msg_id),
+            "rating": -1,
+        },
+    )
+    assert ok.status_code == 200
+    assert ok.json()["rating"] == -1
+    assert fake_repo.chat_messages[-1]["feedback_score"] == -1

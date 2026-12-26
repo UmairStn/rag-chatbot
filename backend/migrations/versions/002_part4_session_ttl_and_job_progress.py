@@ -1,6 +1,6 @@
 """Add chat_sessions.expires_at TTL and ingest_jobs progress columns.
 
-Revision ID: 002_part4_session_ttl_and_job_progress
+Revision ID: 002_session_ttl_and_progress
 Revises: 001_initial_schema
 Create Date: 2026-12-23
 """
@@ -11,7 +11,7 @@ from alembic import op
 import sqlalchemy as sa
 
 # revision identifiers, used by Alembic.
-revision: str = "002_part4_session_ttl_and_job_progress"
+revision: str = "002_session_ttl_and_progress"
 down_revision: Union[str, None] = "001_initial_schema"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
