@@ -6,9 +6,10 @@ An AI-powered Retrieval-Augmented Generation (RAG) chatbot platform that learns 
 
 ## ✨ Overview
 
-- **Backend API (`backend/`)**: Multi-tenant FastAPI service on PostgreSQL + `pgvector` with per-tenant hashed API keys (`sk_live_...`), domain-locked public widget endpoints, SSRF + `slowapi` rate-limit protections, resumable batch background ingestion (`202` + progress polling), encrypted expiring multi-turn chat memory, and Gemini SSE streaming.
-- **Embeddable Widget (`widget/`)**: TypeScript + Vite Shadow DOM UMD bundle (`attachShadow({ mode: "open" })`) with tenant branding auto-load, SSE streaming, `session_id` persistence, product cards, and mobile responsiveness—served from FastAPI (`/widget/rag-chat-widget.umd.js`) or Nginx.
-- **Docker Setup (`docker/`)**: Compose configuration for running PostgreSQL + `pgvector`, the backend API, and widget containers together.
+- **Backend API (`backend/`)**: Multi-tenant FastAPI service on PostgreSQL + `pgvector` with per-tenant hashed API keys (`sk_live_...`), owner Admin JWT login (`/api/v1/auth/login`), domain-locked public widget endpoints, SSRF + `slowapi` rate-limit protections, resumable batch background ingestion (`202` + progress polling), encrypted expiring multi-turn chat memory, bounded agentic tool calling (`max_steps <= 3`), lead capture, feedback ratings, and Gemini SSE streaming.
+- **Owner Admin Dashboard (`dashboard/`)**: React 19 + TypeScript + Tailwind v4 control panel for managing client tenants, allowed domains, resumable ingestion jobs, live widget branding & embed snippets for separate hosted backend URLs, decrypted unanswered-question analytics, and captured leads.
+- **Embeddable Widget (`widget/`)**: TypeScript + Vite Shadow DOM UMD bundle (`attachShadow({ mode: "open" })`) with tenant branding auto-load, SSE streaming, `session_id` persistence, product cards, grounded citation chips, 👍/👎 feedback, and mobile responsiveness—served from FastAPI (`/widget/rag-chat-widget.umd.js`) or Nginx.
+- **Docker Setup (`docker/`)**: Compose configuration for running PostgreSQL + `pgvector`, the backend API, the widget server, and the Admin Dashboard UI together.
 
 ## 🔁 Pipeline Flow
 
@@ -38,10 +39,11 @@ Chat:      POST /api/v1/(public/)chat -> Encrypted Expiring Session -> Condition
    ```
 3. Run offline unit tests:
    ```bash
-   cd backend
-   pytest
+   cd backend && pytest
+   cd ../widget && npm test
+   cd ../dashboard && npm test
    ```
-4. Open API docs at `http://localhost:8000/docs`.
+4. Open API docs at `http://localhost:8000/docs` and the Owner Admin Dashboard at `http://localhost:5173`.
 
 ## 📖 Documentation
 

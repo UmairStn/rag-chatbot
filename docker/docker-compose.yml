@@ -36,7 +36,7 @@ services:
       API_HOST: 0.0.0.0
       API_PORT: 8000
       API_RELOAD: "False"
-      ALLOWED_ORIGINS: "http://localhost:8080,http://127.0.0.1:8080"
+      ALLOWED_ORIGINS: "http://localhost:5173,http://127.0.0.1:5173,http://localhost:8080,http://127.0.0.1:8080"
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-chatbot}:${POSTGRES_PASSWORD:-chatbot}@postgres:5432/${POSTGRES_DB:-chatbot_rag}
     command: sh -c "alembic upgrade head && uvicorn api.main:app --host 0.0.0.0 --port 8000"
 
@@ -47,6 +47,16 @@ services:
       dockerfile: docker/widget.Dockerfile
     ports:
       - "8080:80"
+
+  dashboard:
+    container_name: chatbot-rag-dashboard
+    build:
+      context: ..
+      dockerfile: docker/dashboard.Dockerfile
+      args:
+        VITE_API_URL: ${VITE_API_URL:-http://localhost:8000}
+    ports:
+      - "${DASHBOARD_PORT:-5173}:80"
 
 volumes:
   postgres_data:

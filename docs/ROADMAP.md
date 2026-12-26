@@ -27,15 +27,18 @@ This document tracks completed milestones and remaining architecture upgrades re
 - Built modular TypeScript + Vite UMD pipeline (`widget/src/` → `widget/rag-chat-widget.umd.js`) with offline Vitest + `jsdom` tests (`widget/tests/`).
 - Isolated UI and CSS inside `attachShadow({ mode: "open" })`, removed legacy hardcodes, auto-loaded tenant branding from `/api/v1/public/widget-config/{client_id}`, added SSE streaming + typing indicator, `session_id` persistence + clear button, clickable product cards, inline Retry, mobile responsiveness, and `GET /widget/rag-chat-widget.umd.js` on FastAPI.
 
+### Part 6 — Bounded Agentic RAG & Quality Upgrades
+- Added bounded Gemini tool-calling (`max_steps <= 3`) across `search_knowledge_base`, `search_products`, `get_business_info`, and `capture_lead`.
+- Added `leads` table and `tenants.business_info` (`003_part6_leads_and_business_info.py`), grounded `citations` + `message_id` in chat/SSE responses, `POST /api/v1/public/feedback` rating endpoint, `GET /api/v1/admin/tenants/{client_id}/leads`, and clickable citation chips + 👍/👎 buttons in the Shadow DOM widget.
+
+### Part 7 — Owner-Only Admin Dashboard UI (`dashboard/`)
+- Added owner-only environment credentials (`ADMIN_USERNAME`, `ADMIN_PASSWORD`, `JWT_SECRET_KEY`, `JWT_EXPIRE_MINUTES`), HS256 Admin JWT login (`POST /api/v1/auth/login`, `GET /api/v1/auth/me`), and dual `X-API-Key` / Bearer JWT support in `require_admin_key`.
+- Added Admin Dashboard endpoints (`POST / GET /api/v1/admin/tenants/{client_id}/ingest`, `GET .../ingest/{job_id}`, `GET .../analytics` with decrypted unanswered/downvoted questions, and `PATCH .../leads/{lead_id}`).
+- Built the React 19 + TypeScript + Tailwind v4 SPA (`dashboard/src/`) with configurable separate Backend API URL, solid Black / White / Dark Blue zero-gradient palette, tenant switcher/creator, live ingestion progress polling, domain + widget customizer with live preview and `<script data-api-url="...">` generator, and lead tracking, plus `docker/dashboard.Dockerfile`.
+
 ---
 
 ## Remaining Phases
 
-1. **Part 6 — Bounded Agentic RAG & Quality Upgrades**
-   - Bounded tool-calling (`search_knowledge_base`, `search_products`, `get_business_info`, `capture_lead`) and `POST /api/v1/public/feedback`.
-
-2. **Part 7 — Admin Dashboard UI (Self-Service SaaS Portal)**
-   - React/Next.js + Tailwind dashboard for tenant onboarding, allowed domains, live ingestion progress bars, widget theme preview, and chat/lead analytics.
-
-3. **Part 8 — Production DevOps, CI/CD & CV Polish**
+1. **Part 8 — Production DevOps, CI/CD & CV Polish**
    - GitHub Actions CI (`ruff`, `mypy`, `pytest`, Docker build checks), multi-stage Dockerfiles with `HEALTHCHECK`, structured JSON logging with `X-Request-ID`, and MIT `LICENSE`.
