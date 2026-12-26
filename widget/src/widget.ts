@@ -1,6 +1,17 @@
-import { clearPublicSession, fetchWidgetConfig, streamPublicChat, type FetchLike } from "./api";
+import {
+  clearPublicSession,
+  fetchWidgetConfig,
+  streamPublicChat,
+  submitMessageFeedback,
+  type FetchLike,
+} from "./api";
 import { sanitizeHexColor } from "./config";
-import { escapeHtml, formatMessageHtml, renderProductCardsHtml } from "./format";
+import {
+  escapeHtml,
+  formatMessageHtml,
+  renderCitationsHtml,
+  renderProductCardsHtml,
+} from "./format";
 import { clearSessionId, loadSessionId, saveSessionId } from "./storage";
 import { buildWidgetStyles } from "./styles";
 import type { ChatMessage, ResolvedWidgetConfig, WidgetHandle } from "./types";
@@ -143,7 +154,34 @@ export class RagChatWidget implements WidgetHandle {
           msg.productLinks && msg.productLinks.length > 0
             ? renderProductCardsHtml(msg.productLinks)
             : "";
-        bubble.innerHTML = `${formatMessageHtml(msg.text)}${productsHtml}`;
+        const citationsHtml =
+          msg.citations && msg.citations.length > 0
+            ? renderCitationsHtml(msg.citations)
+            : "";
+        bubble.innerHTML = `${formatMessageHtml(msg.text)}${citationsHtml}${productsHtml}`;
+
+        if (msg.role === "bot" && !msg.isError && msg.messageId && this.sessionId) {
+          const fbRow = document.createElement("div");
+          fbRow.className = "rag-feedback-row";
+
+          const upBtn = document.createElement("button");
+          upBtn.type = "button";
+          upBtn.className = `rag-feedback-btn${msg.feedback === 1 ? " active" : ""}`;
+          upBtn.setAttribute("aria-label", "Helpful");
+          upBtn.textContent = "👍";
+          upBtn.addEventListener("click", () => void this.handleFeedback(msg, 1));
+
+          const downBtn = document.createElement("button");
+          downBtn.type = "button";
+          downBtn.className = `rag-feedback-btn${msg.feedback === -1 ? " active" : ""}`;
+          downBtn.setAttribute("aria-label", "Not helpful");
+          downBtn.textContent = "👎";
+          downBtn.addEventListener("click", () => void this.handleFeedback(msg, -1));
+
+          fbRow.appendChild(upBtn);
+          fbRow.appendChild(downBtn);
+          bubble.appendChild(fbRow);
+        }
 
         if (msg.isError && msg.retryQuery) {
           const retryBtn = document.createElement("button");
@@ -220,6 +258,10 @@ export class RagChatWidget implements WidgetHandle {
               botMsg.productLinks = meta.product_links;
               this.renderMessages();
             }
+            if (meta.citations && meta.citations.length > 0) {
+              botMsg.citations = meta.citations;
+              this.renderMessages();
+            }
           },
           onToken: (tok) => {
             if (tok.text) {
@@ -232,11 +274,17 @@ export class RagChatWidget implements WidgetHandle {
               this.sessionId = done.session_id;
               saveSessionId(this.config.clientId, done.session_id);
             }
+            if (done.message_id) {
+              botMsg.messageId = done.message_id;
+            }
             if (done.answer && !botMsg.text) {
               botMsg.text = done.answer;
             }
             if (done.product_links && done.product_links.length > 0) {
               botMsg.productLinks = done.product_links;
+            }
+            if (done.citations && done.citations.length > 0) {
+              botMsg.citations = done.citations;
             }
             this.renderMessages();
           },
@@ -266,6 +314,22 @@ export class RagChatWidget implements WidgetHandle {
       this.isSending = false;
       this.sendBtn.disabled = false;
     }
+  }
+
+  private async handleFeedback(msg: ChatMessage, rating: 1 | -1): Promise<void> {
+    if (!msg.messageId || !this.sessionId) return;
+    msg.feedback = rating;
+    this.renderMessages();
+    await submitMessageFeedback(
+      this.config.publicApiBase,
+      {
+        client_id: this.config.clientId,
+        session_id: this.sessionId,
+        message_id: msg.messageId,
+        rating,
+      },
+      this.fetchImpl
+    );
   }
 
   public open(): void {

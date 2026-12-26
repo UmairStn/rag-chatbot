@@ -32,11 +32,20 @@ export interface PublicWidgetConfigResponse {
   placeholder: string;
 }
 
+export interface CitationItem {
+  title: string;
+  url: string;
+  section_title?: string;
+}
+
 export interface ChatMessage {
   id: string;
   role: "user" | "bot";
   text: string;
+  messageId?: string;
   productLinks?: string[];
+  citations?: CitationItem[];
+  feedback?: 1 | -1;
   isError?: boolean;
   retryQuery?: string;
 }
@@ -44,6 +53,7 @@ export interface ChatMessage {
 export interface SseMetaPayload {
   session_id?: string;
   product_links?: string[];
+  citations?: CitationItem[];
 }
 
 export interface SseTokenPayload {
@@ -52,8 +62,10 @@ export interface SseTokenPayload {
 
 export interface SseDonePayload {
   session_id?: string;
+  message_id?: string;
   answer?: string;
   product_links?: string[];
+  citations?: CitationItem[];
 }
 
 export interface SseErrorPayload {

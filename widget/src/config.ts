@@ -3,13 +3,15 @@ import type { ResolvedWidgetConfig, WidgetPosition, WidgetUserConfig } from "./t
 const DEFAULT_API_BASE = "http://localhost:8000";
 const DEFAULT_TITLE = "AI Assistant";
 const DEFAULT_GREETING = "Hello! How can I help you today?";
-const DEFAULT_PRIMARY_COLOR = "#4f46e5";
+const DEFAULT_PRIMARY_COLOR = "#1e3a8a";
 const DEFAULT_PLACEHOLDER = "Type your message...";
-const HEX_COLOR_RE = /^#[0-9a-fA-F]{3,8}$/;
+const HEX_COLOR_RE = /^#([0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/;
 
 export function sanitizeHexColor(value: string | undefined, fallback = DEFAULT_PRIMARY_COLOR): string {
   const cleaned = (value || "").trim();
-  return HEX_COLOR_RE.test(cleaned) ? cleaned : fallback;
+  if (!cleaned) return fallback;
+  const candidate = cleaned.startsWith("#") ? cleaned : `#${cleaned}`;
+  return HEX_COLOR_RE.test(candidate) ? candidate.toLowerCase() : fallback;
 }
 
 export function normalizeApiBase(rawUrl: string | undefined, fallbackOrigin = DEFAULT_API_BASE): string {
@@ -87,20 +89,24 @@ export function resolveWidgetConfig(
   const position: WidgetPosition =
     winCfg.position ?? attrCfg.position ?? "bottom-right";
 
+  const validColorOverride = colorOverride
+    ? sanitizeHexColor(colorOverride, "") || undefined
+    : undefined;
+
   return {
     apiBase,
     publicApiBase: `${apiBase}/api/v1/public`,
     clientId,
     title: (titleOverride || "").trim() || DEFAULT_TITLE,
     greeting: (greetingOverride || "").trim() || DEFAULT_GREETING,
-    primaryColor: sanitizeHexColor(colorOverride, DEFAULT_PRIMARY_COLOR),
+    primaryColor: validColorOverride || DEFAULT_PRIMARY_COLOR,
     placeholder: (placeholderOverride || "").trim() || DEFAULT_PLACEHOLDER,
     stream: winCfg.stream ?? attrCfg.stream ?? true,
     position,
     overrides: {
       title: titleOverride,
       greeting: greetingOverride,
-      primaryColor: colorOverride ? sanitizeHexColor(colorOverride) : undefined,
+      primaryColor: validColorOverride,
       placeholder: placeholderOverride,
     },
   };

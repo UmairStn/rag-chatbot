@@ -61,6 +61,42 @@ describe("RagChatWidget Shadow DOM lifecycle", () => {
       "Ask about Acme gear..."
     );
     expect(shadow.querySelector("style")?.textContent).toContain("#059669");
+    expect(fakeFetch).toHaveBeenCalledWith(
+      "https://api.example.com/api/v1/public/widget-config/shop_001",
+      expect.objectContaining({ cache: "no-store" })
+    );
+
+    widget.destroy();
+  });
+
+  it("lets script data-primary-color override remote widget-config color", async () => {
+    document.body.innerHTML = `<script src="https://api.example.com/widget/rag-chat-widget.umd.js" data-client-id="shop_001" data-primary-color="#09090b"></script>`;
+    const fakeFetch = vi.fn(async (url: string) => {
+      if (url.includes("/widget-config/shop_001")) {
+        return new Response(
+          JSON.stringify({
+            client_id: "shop_001",
+            title: "Acme Support",
+            greeting: "Hi!",
+            primary_color: "#059669",
+            placeholder: "Ask...",
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      return new Response(null, { status: 404 });
+    });
+
+    const cfg = resolveWidgetConfig(undefined, document);
+    const widget = new RagChatWidget(cfg, fakeFetch as unknown as typeof fetch);
+
+    await vi.waitFor(() => {
+      expect(widget.getShadowRoot().querySelector(".rag-header-title")?.textContent).toBe(
+        "Acme Support"
+      );
+    });
+    expect(widget.getShadowRoot().querySelector("style")?.textContent).toContain("#09090b");
+    expect(widget.getShadowRoot().querySelector("style")?.textContent).not.toContain("#059669");
 
     widget.destroy();
   });
@@ -82,9 +118,9 @@ describe("RagChatWidget Shadow DOM lifecycle", () => {
         });
       }
       return sseResponse([
-        'event: meta\ndata: {"session_id":"sess_xyz","product_links":["https://shop.example.com/products/bolt-sku-900"]}\n\n',
+        'event: meta\ndata: {"session_id":"sess_xyz","product_links":["https://shop.example.com/products/bolt-sku-900"],"citations":[{"title":"Bolt Spec","url":"https://shop.example.com/products/bolt-sku-900","section_title":"Pricing"}]}\n\n',
         'event: token\ndata: {"text":"Bolt SKU-900 is $49.99."}\n\n',
-        'event: done\ndata: {"session_id":"sess_xyz","answer":"Bolt SKU-900 is $49.99."}\n\n',
+        'event: done\ndata: {"session_id":"sess_xyz","message_id":"msg_123","answer":"Bolt SKU-900 is $49.99."}\n\n',
       ]);
     });
 
@@ -104,7 +140,7 @@ describe("RagChatWidget Shadow DOM lifecycle", () => {
       expect(shadow.querySelector(".rag-retry-btn")).not.toBeNull();
     });
 
-    // Click Retry -> succeeds via SSE & persists session_id
+    // Click Retry -> succeeds via SSE, renders citations + feedback buttons & persists session_id
     (shadow.querySelector(".rag-retry-btn") as HTMLButtonElement).click();
 
     await vi.waitFor(() => {
@@ -113,6 +149,17 @@ describe("RagChatWidget Shadow DOM lifecycle", () => {
 
     expect(localStorage.getItem("rag_chatbot_session_shop_001")).toBe("sess_xyz");
     expect(shadow.querySelector(".rag-product-card")?.textContent).toContain("Bolt Sku 900");
+    expect(shadow.querySelector(".rag-citation-chip")?.textContent).toContain("Bolt Spec");
+
+    const upBtn = shadow.querySelector('button[aria-label="Helpful"]') as HTMLButtonElement;
+    expect(upBtn).not.toBeNull();
+    upBtn.click();
+    await vi.waitFor(() => {
+      expect(fakeFetch).toHaveBeenCalledWith(
+        "https://api.example.com/api/v1/public/feedback",
+        expect.objectContaining({ method: "POST" })
+      );
+    });
 
     // Clear session button resets storage and messages
     (shadow.querySelector(".rag-clear-btn") as HTMLButtonElement).click();

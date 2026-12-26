@@ -9,13 +9,14 @@ describe("widget config resolution", () => {
     expect(normalizeApiBase(undefined)).toBe("http://localhost:8000");
   });
 
-  it("sanitizes hex colors and rejects CSS injection", () => {
+  it("sanitizes and normalizes hex colors and rejects CSS injection", () => {
     expect(sanitizeHexColor("#112233")).toBe("#112233");
-    expect(sanitizeHexColor("red; background: url(evil)")).toBe("#4f46e5");
+    expect(sanitizeHexColor("09090B")).toBe("#09090b");
+    expect(sanitizeHexColor("red; background: url(evil)")).toBe("#1e3a8a");
   });
 
   it("merges window.RAGChatBot and script data-* attributes cleanly", () => {
-    document.body.innerHTML = `<script src="https://cdn.myapi.com/widget/rag-chat-widget.umd.js" data-client-id="attr_shop" data-title="Attr Title" data-position="bottom-left"></script>`;
+    document.body.innerHTML = `<script src="https://cdn.myapi.com/widget/rag-chat-widget.umd.js" data-client-id="attr_shop" data-title="Attr Title" data-position="bottom-left" data-primary-color="09090b"></script>`;
 
     const resolvedFromAttrs = resolveWidgetConfig({}, document);
     expect(resolvedFromAttrs.apiBase).toBe("https://cdn.myapi.com");
@@ -23,6 +24,13 @@ describe("widget config resolution", () => {
     expect(resolvedFromAttrs.clientId).toBe("attr_shop");
     expect(resolvedFromAttrs.title).toBe("Attr Title");
     expect(resolvedFromAttrs.position).toBe("bottom-left");
+    expect(resolvedFromAttrs.primaryColor).toBe("#09090b");
+    expect(resolvedFromAttrs.overrides.primaryColor).toBe("#09090b");
+
+    document.body.innerHTML = `<script src="https://cdn.myapi.com/widget/rag-chat-widget.umd.js" data-client-id="attr_shop" data-primary-color="not-a-color"></script>`;
+    const invalidAttr = resolveWidgetConfig({}, document);
+    expect(invalidAttr.primaryColor).toBe("#1e3a8a");
+    expect(invalidAttr.overrides.primaryColor).toBeUndefined();
 
     const resolvedFromGlobal = resolveWidgetConfig(
       {

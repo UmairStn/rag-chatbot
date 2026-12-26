@@ -1,3 +1,5 @@
+import type { CitationItem } from "./types";
+
 export function escapeHtml(text: string): string {
   return String(text ?? "")
     .replace(/&/g, "&amp;")
@@ -151,6 +153,26 @@ export function renderProductCardsHtml(links: string[]): string {
     <div class="rag-products">
       <div class="rag-products-label">Recommended Links</div>
       <div class="rag-products-list">${cards}</div>
+    </div>
+  `;
+}
+
+export function renderCitationsHtml(citations: CitationItem[]): string {
+  const safeItems = (citations || []).filter((c) => c && isSafeHttpUrl(c.url));
+  if (safeItems.length === 0) return "";
+
+  const chips = safeItems
+    .map((c) => {
+      const label = escapeHtml(c.title || extractProductTitle(c.url));
+      const href = escapeHtml(c.url);
+      return `<a class="rag-citation-chip" href="${href}" target="_blank" rel="noopener noreferrer">${label}</a>`;
+    })
+    .join("");
+
+  return `
+    <div class="rag-citations">
+      <span class="rag-citations-label">Sources:</span>
+      ${chips}
     </div>
   `;
 }

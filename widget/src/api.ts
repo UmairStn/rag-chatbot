@@ -1,4 +1,5 @@
 import type {
+  CitationItem,
   PublicWidgetConfigResponse,
   SseDonePayload,
   SseErrorPayload,
@@ -30,6 +31,7 @@ export async function fetchWidgetConfig(
       `${publicApiBase}/widget-config/${encodeURIComponent(clientId)}`,
       {
         method: "GET",
+        cache: "no-store",
         headers: { Accept: "application/json" },
       }
     );
@@ -138,7 +140,9 @@ export async function streamPublicChat(
       status?: string;
       answer?: string;
       session_id?: string;
+      message_id?: string;
       product_links?: string[];
+      citations?: CitationItem[];
       message?: string;
     };
     if (jsonData.status && jsonData.status !== "success") {
@@ -146,8 +150,10 @@ export async function streamPublicChat(
     }
     callbacks.onDone?.({
       session_id: jsonData.session_id,
+      message_id: jsonData.message_id,
       answer: jsonData.answer || "",
       product_links: jsonData.product_links || [],
+      citations: jsonData.citations || [],
     });
     return;
   }
@@ -177,5 +183,27 @@ export async function streamPublicChat(
   buffer += decoder.decode();
   if (buffer.trim()) {
     dispatchSseBlock(buffer, callbacks);
+  }
+}
+
+export async function submitMessageFeedback(
+  publicApiBase: string,
+  payload: {
+    client_id: string;
+    session_id: string;
+    message_id: string;
+    rating: 1 | -1;
+  },
+  customFetch?: FetchLike
+): Promise<boolean> {
+  try {
+    const resp = await getFetch(customFetch)(`${publicApiBase}/feedback`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    return resp.ok;
+  } catch {
+    return false;
   }
 }

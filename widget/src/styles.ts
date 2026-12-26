@@ -268,6 +268,67 @@ export function buildWidgetStyles(primaryColor: string, position: WidgetPosition
       background: #fee2e2;
     }
 
+    .rag-citations {
+      margin-top: 8px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .rag-citations-label {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--rag-muted);
+    }
+
+    .rag-citation-chip {
+      font-size: 11px;
+      padding: 2px 8px;
+      border-radius: 9999px;
+      background: var(--rag-surface);
+      border: 1px solid var(--rag-border);
+      color: var(--rag-primary) !important;
+      text-decoration: none !important;
+      max-width: 180px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .rag-citation-chip:hover {
+      border-color: var(--rag-primary);
+    }
+
+    .rag-feedback-row {
+      margin-top: 6px;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .rag-feedback-btn {
+      border: 1px solid var(--rag-border);
+      background: #ffffff;
+      border-radius: 6px;
+      padding: 2px 7px;
+      font-size: 12px;
+      cursor: pointer;
+      color: var(--rag-muted);
+      transition: all 0.15s ease;
+    }
+
+    .rag-feedback-btn:hover {
+      border-color: var(--rag-primary);
+      color: var(--rag-text);
+    }
+
+    .rag-feedback-btn.active {
+      border-color: var(--rag-primary);
+      background: var(--rag-surface);
+      color: var(--rag-primary);
+    }
+
     .rag-typing {
       display: inline-flex;
       align-items: center;
